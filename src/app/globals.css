@@ -1,0 +1,143 @@
+/* 研报风格样式，限定在 .report 容器内，不影响其他地方 */
+
+.report {
+  font-family: 'Source Serif Pro', 'Songti SC', 'STSong', 'SimSun', Georgia, serif;
+  font-size: 15px;
+  line-height: 1.85;
+  color: #222;
+  background: #fff;
+  padding: 32px 40px;
+  border: 1px solid #e0e0e0;
+  border-radius: 8px;
+  margin-top: 24px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+.report h1,
+.report h2,
+.report h3,
+.report h4 {
+  font-family: 'Source Serif Pro', 'Songti SC', 'STSong', 'SimSun', Georgia, serif;
+  color: #111;
+  margin-top: 1.8em;
+  margin-bottom: 0.6em;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.report h1 {
+  font-size: 22px;
+  border-bottom: 2px solid #222;
+  padding-bottom: 8px;
+  margin-top: 0;
+}
+
+.report h2 {
+  font-size: 18px;
+  border-bottom: 1px solid #ccc;
+  padding-bottom: 6px;
+}
+
+.report h3 {
+  font-size: 16px;
+  color: #333;
+}
+
+.report p {
+  margin: 0.8em 0;
+  text-align: justify;
+}
+
+.report ul,
+.report ol {
+  margin: 0.8em 0;
+  padding-left: 1.6em;
+}
+
+.report li {
+  margin: 0.4em 0;
+}
+
+.report strong {
+  color: #000;
+  font-weight: 600;
+}
+
+.report em {
+  color: #555;
+}
+
+.report blockquote {
+  margin: 1em 0;
+  padding: 8px 16px;
+  border-left: 3px solid #ccc;
+  color: #555;
+  background: #fafafa;
+}
+
+.report code {
+  font-family: 'SF Mono', 'Menlo', monospace;
+  font-size: 13px;
+  background: #f3f3f3;
+  padding: 1px 5px;
+  border-radius: 3px;
+  color: #c7254e;
+}
+
+.report pre {
+  background: #f7f7f7;
+  border: 1px solid #e0e0e0;
+  border-radius: 4px;
+  padding: 12px;
+  overflow-x: auto;
+  font-size: 13px;
+}
+
+.report pre code {
+  background: none;
+  padding: 0;
+  color: #222;
+}
+
+.report table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1.2em 0;
+  font-size: 13px;
+  background: #fff;
+}
+
+.report th,
+.report td {
+  border: 1px solid #d0d0d0;
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: top;
+  line-height: 1.5;
+}
+
+.report th {
+  background: #f0f0f0;
+  font-weight: 600;
+  color: #111;
+}
+
+.report tbody tr:nth-child(even) {
+  background: #fafafa;
+}
+
+.report hr {
+  border: none;
+  border-top: 1px solid #ddd;
+  margin: 2em 0;
+}
+
+.report a {
+  color: #0a5fb8;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.report a:hover {
+  color: #003d80;
+}
