@@ -9,6 +9,19 @@ export type SubQuestionTemplate = {
   id: string;
   questionTemplate: string;
   searchQueryTemplate: string;
+  // 可选的"官方优先"补充检索 query（{topic} 占位符同上）。
+  // 命中时会额外发起一次抓全文的检索，优先覆盖 SEC/交易所/公司官方披露，
+  // 用于业务结构、客户集中度、财务数据这类最容易被二手摘要拼错的子问题。
+  officialQueryTemplate?: string;
+  // 配合 officialQueryTemplate：官方原文体量很大（10-K 动辄十几万字），
+  // 不能只切文档开头，需要围绕这些关键词定位真正有数据的段落。
+  focusKeywords?: string[];
+  // 官方检索经常需要比普通检索更长的时间窗：例如客户集中度在 10-K 里，
+  // 但普通子问题可能只查 6 个月。
+  officialTimeRange?: TimeRange;
+  officialMaxResults?: number;
+  // 进入最终 prompt 前的证据块保底预算，避免高优先级子问题被全局 cap 挤掉。
+  evidenceBudget?: number;
   required: boolean;
   timeRange: TimeRange;
 };
@@ -30,6 +43,11 @@ export type SubQuestion = {
   id: string;
   question: string;
   searchQuery: string;
+  officialSearchQuery?: string;
+  focusKeywords: string[];
+  officialTimeRange?: TimeRange;
+  officialMaxResults?: number;
+  evidenceBudget?: number;
   required: boolean;
   timeRange: TimeRange;
 };
@@ -40,6 +58,11 @@ export function renderSubQuestion(template: SubQuestionTemplate, topic: string):
     id: template.id,
     question: template.questionTemplate.replace(/\{topic\}/g, topic),
     searchQuery: template.searchQueryTemplate.replace(/\{topic\}/g, topic),
+    officialSearchQuery: template.officialQueryTemplate?.replace(/\{topic\}/g, topic),
+    focusKeywords: template.focusKeywords ?? [],
+    officialTimeRange: template.officialTimeRange,
+    officialMaxResults: template.officialMaxResults,
+    evidenceBudget: template.evidenceBudget,
     required: template.required,
     timeRange: template.timeRange,
   };

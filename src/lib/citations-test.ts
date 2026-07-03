@@ -76,12 +76,28 @@ function testChunkCitedSentenceIsNotFlaggedAsUncited() {
   console.log('[PASS] 新格式 citation 句子不会被误判为无引用');
 }
 
+function testTierSuffixWithJiIsParsed() {
+  const report = 'FQ3-26 营收 414.6 亿美元 [10-03·A级]。';
+  const claims = extractCitedClaims(report);
+
+  assert.equal(claims.length, 1);
+  assert.deepEqual(claims[0].citations[0], {
+    index: 10,
+    tier: 'A',
+    chunkIndex: 3,
+    evidenceId: '10-03',
+  });
+
+  console.log('[PASS] [10-03·A级] 格式可解析为可点击 citation');
+}
+
 function main() {
   testLegacyFormatStillWorks();
   testChunkFormatParsed();
   testUnpaddedChunkIsTolerated();
   testMultipleCitationsInOneSentence();
   testChunkCitedSentenceIsNotFlaggedAsUncited();
+  testTierSuffixWithJiIsParsed();
   console.log('\n全部通过 ✅');
 }
 

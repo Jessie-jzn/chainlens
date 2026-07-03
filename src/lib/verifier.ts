@@ -39,9 +39,12 @@ export type VerifySource = {
 };
 
 const SAMPLE_SIZE = 5;
-const DEEP_MAX_CLAIMS = 25;
+const DEEP_MAX_SOFT_CLAIMS = 25;
 const BATCH_SIZE = 5;
 const MAX_ISSUES = 15;
+
+const HARD_FACT_PATTERN =
+  /\d|%|\$|¥|￥|20\d{2}|FY\s*20\d{2}|Q[1-4]|EPS|PE|PB|毛利率|营收|收入|净利润|市值|guidance|outlook|revenue|income|margin|cash flow|customer|客户|供应商/i;
 
 // ── 默认核查：citation 完整性（无 LLM）────────────────────────────
 export function checkCitationIntegrity(
@@ -132,9 +135,9 @@ export async function sampleVerifyReport(
   evidenceChunks: EvidenceChunk[] = [],
 ): Promise<VerificationResult> {
   const allClaims = extractCitedClaims(report);
-  const sampled = pickSampleClaims(allClaims, SAMPLE_SIZE);
+  const selected = pickQuickVerificationClaims(allClaims);
 
-  if (sampled.length === 0) {
+  if (selected.length === 0) {
     return {
       totalChecked: 0,
       issuesFound: 0,
@@ -144,12 +147,17 @@ export async function sampleVerifyReport(
     };
   }
 
-  const issues = await verifyClaimsWithLLM(sampled, sources, evidenceChunks);
+  const issues = await verifyClaimsInBatches(selected, sources, evidenceChunks);
+  const selectedHardCount = selected.filter(isHardFactClaim).length;
+  const totalHardCount = allClaims.filter(isHardFactClaim).length;
+  const totalSoftCount = Math.max(allClaims.length - totalHardCount, 0);
   return {
-    totalChecked: sampled.length,
+    totalChecked: selected.length,
     issuesFound: issues.length,
     issues,
-    summary: `抽样核查 ${sampled.length}/${allClaims.length} 条标注事实`,
+    summary: `硬事实全量核查 ${selectedHardCount}/${totalHardCount} 条 + 定性抽样 ${
+      selected.length - selectedHardCount
+    }/${totalSoftCount} 条`,
     mode: 'quick',
   };
 }
@@ -161,7 +169,7 @@ export async function deepVerifyReport(
   evidenceChunks: EvidenceChunk[] = [],
 ): Promise<VerificationResult> {
   const allClaims = extractCitedClaims(report);
-  const capped = allClaims.slice(0, DEEP_MAX_CLAIMS);
+  const capped = pickDeepVerificationClaims(allClaims);
 
   if (capped.length === 0) {
     return {
@@ -173,22 +181,20 @@ export async function deepVerifyReport(
     };
   }
 
-  const allIssues: VerificationIssue[] = [];
-  for (let i = 0; i < capped.length; i += BATCH_SIZE) {
-    const batch = capped.slice(i, i + BATCH_SIZE);
-    const batchIssues = await verifyClaimsWithLLM(batch, sources, evidenceChunks);
-    allIssues.push(...batchIssues);
-  }
+  const allIssues = await verifyClaimsInBatches(capped, sources, evidenceChunks);
 
   const deduped = dedupeIssues(allIssues).slice(0, MAX_ISSUES);
+  const checkedHardCount = capped.filter(isHardFactClaim).length;
+  const totalHardCount = allClaims.filter(isHardFactClaim).length;
+  const checkedSoftCount = capped.length - checkedHardCount;
   return {
     totalChecked: capped.length,
     issuesFound: deduped.length,
     issues: deduped,
     summary:
       deduped.length === 0
-        ? `深度核查 ${capped.length} 条标注事实，均在引用资料中找到依据`
-        : `深度核查 ${capped.length} 条，发现 ${deduped.length} 处可疑`,
+        ? `深度核查硬事实 ${checkedHardCount}/${totalHardCount} 条 + 定性事实 ${checkedSoftCount} 条，均在引用资料中找到依据`
+        : `深度核查硬事实 ${checkedHardCount}/${totalHardCount} 条 + 定性事实 ${checkedSoftCount} 条，发现 ${deduped.length} 处可疑`,
     mode: 'deep',
   };
 }
@@ -209,6 +215,46 @@ export function mergeVerificationResults(...results: VerificationResult[]): Veri
     summary,
     mode: 'quick',
   };
+}
+
+function isHardFactClaim(claim: CitedClaim): boolean {
+  return HARD_FACT_PATTERN.test(claim.text);
+}
+
+function dedupeClaims(claims: CitedClaim[]): CitedClaim[] {
+  const seen = new Set<string>();
+  return claims.filter((claim) => {
+    const key = claim.text;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function pickQuickVerificationClaims(claims: CitedClaim[]): CitedClaim[] {
+  const hard = claims.filter(isHardFactClaim);
+  const soft = claims.filter((claim) => !isHardFactClaim(claim));
+  return dedupeClaims([...hard, ...pickSampleClaims(soft, SAMPLE_SIZE)]);
+}
+
+function pickDeepVerificationClaims(claims: CitedClaim[]): CitedClaim[] {
+  const hard = claims.filter(isHardFactClaim);
+  const soft = claims.filter((claim) => !isHardFactClaim(claim)).slice(0, DEEP_MAX_SOFT_CLAIMS);
+  return dedupeClaims([...hard, ...soft]);
+}
+
+async function verifyClaimsInBatches(
+  claims: CitedClaim[],
+  sources: VerifySource[],
+  evidenceChunks: EvidenceChunk[] = [],
+): Promise<VerificationIssue[]> {
+  const allIssues: VerificationIssue[] = [];
+  for (let i = 0; i < claims.length; i += BATCH_SIZE) {
+    const batch = claims.slice(i, i + BATCH_SIZE);
+    const batchIssues = await verifyClaimsWithLLM(batch, sources, evidenceChunks);
+    allIssues.push(...batchIssues);
+  }
+  return dedupeIssues(allIssues).slice(0, MAX_ISSUES);
 }
 
 // ── 内部：按 claim 只取引用来源的截断摘要，纯 JSON LLM 核查 ─────
@@ -270,11 +316,21 @@ URL: ${chunk.url}
     )
     .join('\n');
 
-  const prompt = `对照下方资料，检验报告句子是否有原文依据。
-- 能摘出对应原话 → 不算 issue
-- 摘不出但有相似内容 → severity: medium
-- 完全无依据 → severity: high
-- 只看资料，不用训练知识
+  const prompt = `对照下方资料，做"事实原子级别"核查。不要只判断语义方向是否接近。
+
+核查步骤（必须在内部完成）：
+1. 先把每条报告句子拆成原子事实。每个原子事实尽量包含:
+   - subject: 主体/公司/产品/客户/供应商/期间
+   - metric: 指标或关系，例如收入、净利润、占比、EPS、客户集中度、供应关系
+   - value: 数值/百分比/日期/名称/评级/方向
+   - unit: 单位，例如美元、亿元、%、bps、股、年、季度
+   - period: 年份、季度、截至日期或口径
+2. 只用该句引用的证据块/来源逐字段比对这些原子事实。
+3. 数字、单位、期间、主体、机构名、客户名、产品名必须精确匹配。方向相近但字段不一致也算问题。
+4. 报告把"预测/估算/据报道"写成确定事实，或把 C 级/二手信息包装成官方披露，也算问题。
+5. 来源只支持更宽泛描述、不能支持具体数值/名称/期间时，severity: medium。
+6. 来源完全找不到对应原子事实，或关键数字/单位/主体/日期错误，severity: high。
+7. 只看资料，不用训练知识。不要因为你知道背景知识就放行。
 
 待核查（${claims.length} 条）：
 ${claimsBlock}
@@ -283,13 +339,14 @@ ${claimsBlock}
 ${sourceBlocks}
 
 只输出 JSON 对象，不要 markdown 代码块，不要任何解释文字：
-{"totalChecked":${claims.length},"issues":[{"claim":"报告原句","severity":"high","reason":"一句话","evidence":"原文摘录或未找到","citedSources":[1]}],"summary":"一句话"}`;
+{"totalChecked":${claims.length},"issues":[{"claim":"报告原句","severity":"high","reason":"指出哪个原子事实的 subject/metric/value/unit/period 不匹配","evidence":"原文摘录或未找到","citedSources":[1]}],"summary":"一句话"}`;
 
   const raw = await completeLLM(
     [
       {
         role: 'system',
-        content: '你是事实核查员。只输出合法 JSON 对象，issues 最多 10 条。',
+        content:
+          '你是严格的金融事实核查员。你必须逐字段比对数字、单位、日期、主体、机构名和口径。只输出合法 JSON 对象，issues 最多 10 条。',
       },
       { role: 'user', content: prompt },
     ],

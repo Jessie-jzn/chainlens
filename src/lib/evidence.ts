@@ -39,6 +39,75 @@ const DEFAULT_OPTIONS: Required<SplitEvidenceOptions> = {
   maxChunkChars: 450,
 };
 
+// 第三道硬上限：不管资料条数多少，整份 prompt 最多塞这么多 evidence chunk。
+// 前两道限制（每条 source 最多几个 chunk / 单个 chunk 最多几字）只能约束「单条 source」，
+// 挡不住「资料条数本身变多」导致的线性膨胀（15 条 × 2 → 100 条 × 2），所以需要一个全局总量闸门。
+// company-research evidenceBudget 合计约 79；留余量给 industry-chain。
+export const MAX_TOTAL_EVIDENCE_CHUNKS = 95;
+
+// 官方原文（Tavily raw_content + 关键词定位）按窗口分别切块后合并；
+// 每个窗口最多 2 块，整条 source 合计最多 6 块。
+export const OFFICIAL_RAW_CHUNK_OPTIONS: SplitEvidenceOptions = {
+  sentencesPerChunk: 4,
+  maxChunksPerSource: 6,
+  maxChunkChars: 650,
+};
+
+// 业绩新闻稿：每个 regex 窗口/章节单独成块，避免按句切分截断 Revenue/Outlook
+export const EARNINGS_SECTION_CHUNK_OPTIONS: SplitEvidenceOptions = {
+  maxChunksPerSource: 14,
+  maxChunkChars: 1400,
+};
+
+export function splitSegmentsAsSingleChunks(
+  source: EvidenceSourceInput,
+  segments: string[],
+  options: SplitEvidenceOptions = {},
+): EvidenceChunk[] {
+  const { maxChunksPerSource, maxChunkChars } = {
+    ...EARNINGS_SECTION_CHUNK_OPTIONS,
+    maxChunksPerSource: EARNINGS_SECTION_CHUNK_OPTIONS.maxChunksPerSource ?? 14,
+    maxChunkChars: EARNINGS_SECTION_CHUNK_OPTIONS.maxChunkChars ?? 1400,
+    ...options,
+  };
+
+  const chunks: EvidenceChunk[] = [];
+  for (const segment of segments) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+    if (chunks.length >= maxChunksPerSource) break;
+
+    let text = trimmed;
+    if (text.length > maxChunkChars) {
+      text = `${text.slice(0, maxChunkChars)}…`;
+    }
+
+    const chunkIndex = chunks.length + 1;
+    chunks.push({
+      sourceIndex: source.sourceIndex,
+      chunkIndex,
+      evidenceId: formatEvidenceId(source.sourceIndex, chunkIndex),
+      tier: source.tier,
+      tierReason: source.tierReason,
+      title: source.title,
+      url: source.url,
+      text,
+      startOffset: 0,
+      endOffset: text.length,
+    });
+  }
+
+  return chunks;
+}
+
+const OFFICIAL_WINDOW_CHUNK_OPTIONS: SplitEvidenceOptions = {
+  sentencesPerChunk: 4,
+  maxChunksPerSource: 2,
+  maxChunkChars: 650,
+};
+
+const TIER_RANK: Record<Tier, number> = { A: 0, B: 1, C: 2, D: 3 };
+
 // 中/英文句末标点或换行处切开；标点保留在句尾，分隔符本身丢弃
 const SENTENCE_SPLIT_REGEX = /(?<=[。！？\.!?])\s*|\n+/;
 
@@ -131,4 +200,62 @@ export function splitEvidenceChunks(
   }
 
   return chunks;
+}
+
+// 把多个互不相邻的文本段（如官方文档的关键词窗口）分别切块后合并。
+// 每个 segment 独立走 splitEvidenceChunks，避免跨段切句把不相关句子缝进同一 chunk。
+export function splitEvidenceChunksFromSegments(
+  source: EvidenceSourceInput,
+  segments: string[],
+  options: SplitEvidenceOptions = {},
+): EvidenceChunk[] {
+  const { maxChunksPerSource } = { ...DEFAULT_OPTIONS, ...options };
+  const chunks: EvidenceChunk[] = [];
+
+  for (const segment of segments) {
+    const trimmed = segment.trim();
+    if (!trimmed) continue;
+
+    const segmentChunks = splitEvidenceChunks(
+      { ...source, content: trimmed },
+      OFFICIAL_WINDOW_CHUNK_OPTIONS,
+    );
+
+    for (const c of segmentChunks) {
+      if (chunks.length >= maxChunksPerSource) return chunks;
+      const chunkIndex = chunks.length + 1;
+      chunks.push({
+        ...c,
+        chunkIndex,
+        evidenceId: formatEvidenceId(source.sourceIndex, chunkIndex),
+      });
+    }
+  }
+
+  return chunks;
+}
+
+// 全局裁剪：当所有 source 切出的 chunk 总数超过上限时，按来源等级优先保留
+// （A 级优先，B 级其次，C 级最后），同级内保持原始顺序（先到先得），
+// 而不是简单粗暴地砍掉数组尾部——避免砍掉的恰好是排在后面但等级更高的证据。
+export function capTotalEvidenceChunks(
+  chunks: EvidenceChunk[],
+  maxTotal: number = MAX_TOTAL_EVIDENCE_CHUNKS,
+): EvidenceChunk[] {
+  if (chunks.length <= maxTotal) return chunks;
+
+  const keepIds = new Set(
+    chunks
+      .map((chunk, seq) => ({ chunk, seq }))
+      .sort((a, b) => {
+        const tierDiff = TIER_RANK[a.chunk.tier] - TIER_RANK[b.chunk.tier];
+        return tierDiff !== 0 ? tierDiff : a.seq - b.seq;
+      })
+      .slice(0, maxTotal)
+      .map((x) => x.chunk.evidenceId),
+  );
+
+  // filter 而非重新拼接排序结果，是为了保留 chunk 在原 source 顺序里的相对位置，
+  // 方便调用方（planner.ts）按 source 分组渲染 prompt 文本。
+  return chunks.filter((c) => keepIds.has(c.evidenceId));
 }

@@ -2,10 +2,8 @@ import type { Tier } from './grader';
 import { formatEvidenceId } from './evidence';
 
 // 兼容旧格式 [3·B]（source-level）与新格式 [3-02·B]（chunk-level）。
-// chunk 位用宽松的 \d+ 而非严格两位数：这里解析的是 LLM 输出的自由文本，
-// 模型很可能漏写补零（写成 [3-2·B]），若解析过严会让这条引用直接从统计里消失。
-// 标准化的两位数 evidenceId 交给 formatEvidenceId() 在解析后重建。
-export const CITATION_REGEX = /\[(\d+)(?:-(\d+))?\s*·\s*([A-D])\]/g;
+// 也兼容模型从资料标签复制的 [3-02·A级]（带「级」字）。
+export const CITATION_REGEX = /\[(\d+)(?:-(\d+))?\s*·\s*([A-D])级?\]/g;
 
 export type CitationRef = {
   index: number; // sourceIndex
@@ -19,7 +17,8 @@ export type CitedClaim = {
   citations: CitationRef[];
 };
 
-const FACT_PATTERN = /\d+%|\d+[\d,.]*\s*(亿|万|美元|元|倍)|占.{0,8}份额|营收|净利润|市值/;
+const FACT_PATTERN =
+  /\d+%|\d+[\d,.]*\s*(亿|万|美元|元|人民币|港元|日元|billion|million|trillion|bn|mn|倍|bps?|个基点|pct|percentage points?)|\$[\d,.]+|¥[\d,.]+|20\d{2}[-年/]\d{0,2}|FY\s*20\d{2}|Q[1-4]|EPS|PE|PB|毛利率|营收|收入|净利润|市值|guidance|outlook|revenue|income|margin|cash flow/i;
 
 // 从报告里抽取带 [N·等级] 或 [N-CC·等级] 标注的句子
 export function extractCitedClaims(report: string): CitedClaim[] {

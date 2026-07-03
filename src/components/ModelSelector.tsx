@@ -22,9 +22,9 @@ type ProviderInfo = {
 const PROVIDERS: ProviderInfo[] = [
   {
     id: 'deepseek',
-    name: 'DeepSeek V3',
+    name: 'DeepSeek V4 Pro',
     subtitle: '中文强 · 便宜 · 国内直连',
-    description: '日常使用最优。报告质量稳定,成本最低（单次研究 < ¥0.5）。',
+    description: '日常使用最优。报告质量稳定,成本最低（单次研究 < ¥0.5）。可用 DEEPSEEK_MODEL 切换到 V4 Flash。',
     badge: '推荐',
     badgeColor: '#34a853',
   },

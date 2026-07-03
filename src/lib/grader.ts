@@ -30,6 +30,8 @@ const DOMAIN_TIERS: Record<string, { tier: Tier; reason: string }> = {
   'csrc.gov.cn': { tier: 'A', reason: '证监会' },
   'miit.gov.cn': { tier: 'A', reason: '工信部' },
   'ndrc.gov.cn': { tier: 'A', reason: '发改委' },
+  'investors.micron.com': { tier: 'A', reason: '美光投资者关系官网' },
+  'micron.com': { tier: 'A', reason: '美光官网' },
 
   // ===== B 级：高可信二手 =====
   'caixin.com': { tier: 'B', reason: '财新' },
@@ -63,6 +65,9 @@ const DOMAIN_TIERS: Record<string, { tier: Tier; reason: string }> = {
   'tmtpost.com': { tier: 'C', reason: '钛媒体' },
   'eet-china.com': { tier: 'C', reason: '电子工程专辑' },
   'semiinsights.com': { tier: 'C', reason: '半导体行业观察' },
+  'trendforce.com': { tier: 'B', reason: 'TrendForce 集邦咨询' },
+  'omdia.com': { tier: 'B', reason: 'Omdia 行业研究' },
+  'counterpointresearch.com': { tier: 'B', reason: 'Counterpoint Research' },
   'fxbaogao.com': { tier: 'C', reason: '发现报告（研报聚合平台，非一手来源）' },
 
   // ===== D 级：聚合 / 社区 / 自媒体 =====

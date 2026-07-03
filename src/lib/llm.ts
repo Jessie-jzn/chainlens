@@ -28,7 +28,8 @@ type ProviderConfig = {
 const PROVIDERS: Record<LLMProvider, ProviderConfig> = {
   deepseek: {
     baseURL: 'https://api.deepseek.com/v1',
-    model: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+    // deepseek-chat/deepseek-reasoner 将于 2026-07-24 停用，统一切到 DeepSeek-V4 旗舰版
+    model: process.env.DEEPSEEK_MODEL || 'deepseek-v4-pro',
     apiKeyEnv: 'DEEPSEEK_API_KEY',
     protocol: 'openai',
   },
@@ -93,9 +94,34 @@ export function resolveGraderProvider(): LLMProvider {
   return 'deepseek';
 }
 
+const PROVIDER_LABELS: Record<LLMProvider, string> = {
+  deepseek: 'DeepSeek',
+  claude: 'Claude',
+  openai: 'OpenAI',
+  tongyi: '通义',
+  doubao: '豆包',
+  gemini: 'Gemini',
+  kimi: 'Kimi',
+  zhipu: '智谱',
+  openrouter: 'OpenRouter',
+};
+
+function formatLlmApiError(status: number, errText: string, provider: LLMProvider): string {
+  const label = PROVIDER_LABELS[provider];
+  const lower = errText.toLowerCase();
+  if (status === 402 || lower.includes('insufficient balance')) {
+    return `${label} API 余额不足 (402)。请到 ${label} 控制台充值，或在 .env.local 把 LLM_PROVIDER / GRADER_LLM_PROVIDER 换成有余额的 provider 后重启 dev server。`;
+  }
+  if (status === 401) {
+    return `${label} API Key 无效 (401)。请检查 .env.local 中的 ${PROVIDERS[provider].apiKeyEnv}。`;
+  }
+  return `LLM API error ${status}: ${errText}`;
+}
+
 export async function* streamLLM(
   messages: LLMMessage[],
   provider?: LLMProvider,
+  signal?: AbortSignal,
 ): AsyncGenerator<string, void, unknown> {
   const p = resolveProvider(provider);
   const config = PROVIDERS[p];
@@ -103,9 +129,9 @@ export async function* streamLLM(
   if (!apiKey) throw new Error(`Missing API key: ${config.apiKeyEnv}`);
 
   if (config.protocol === 'openai') {
-    yield* streamOpenAICompatible(config, apiKey, messages, p);
+    yield* streamOpenAICompatible(config, apiKey, messages, p, signal);
   } else {
-    yield* streamAnthropic(config, apiKey, messages);
+    yield* streamAnthropic(config, apiKey, messages, signal);
   }
 }
 
@@ -114,6 +140,7 @@ async function* streamOpenAICompatible(
   apiKey: string,
   messages: LLMMessage[],
   provider: LLMProvider,
+  signal?: AbortSignal,
 ): AsyncGenerator<string, void, unknown> {
   const body: Record<string, unknown> = {
     model: config.model,
@@ -134,11 +161,12 @@ async function* streamOpenAICompatible(
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify(body),
+    signal,
   });
 
   if (!res.ok || !res.body) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`LLM API error ${res.status}: ${errText}`);
+    throw new Error(formatLlmApiError(res.status, errText, provider));
   }
 
   const reader = res.body.getReader();
@@ -146,6 +174,10 @@ async function* streamOpenAICompatible(
   let buffer = '';
 
   while (true) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
@@ -170,6 +202,7 @@ async function* streamAnthropic(
   config: ProviderConfig,
   apiKey: string,
   messages: LLMMessage[],
+  signal?: AbortSignal,
 ): AsyncGenerator<string, void, unknown> {
   // Anthropic 的 system 是单独字段,不在 messages 数组里
   const systemMessages = messages.filter((m) => m.role === 'system');
@@ -191,6 +224,7 @@ async function* streamAnthropic(
       stream: true,
       temperature: 0.3,
     }),
+    signal,
   });
 
   if (!res.ok || !res.body) {
@@ -205,6 +239,10 @@ async function* streamAnthropic(
   // Anthropic SSE 格式:event: <type>\ndata: <json>\n\n
   // 我们只关心 content_block_delta 事件里的 text_delta
   while (true) {
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
@@ -276,7 +314,7 @@ async function completeOpenAICompatible(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(`LLM API error ${res.status}: ${errText}`);
+    throw new Error(formatLlmApiError(res.status, errText, provider));
   }
 
   const data = (await res.json()) as {

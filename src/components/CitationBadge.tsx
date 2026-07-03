@@ -83,7 +83,7 @@ export function CitationBadge({
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
-  const popoverRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -143,7 +143,11 @@ export function CitationBadge({
       </button>
 
       {open && (
-        <div
+        // 注意：这个浮层最终会被渲染在 Markdown 的 <p> 内部（见 ReportRenderer 里
+        // <cite>/<CitationBadge> 的插入位置），<p> 只允许 phrasing content，不能嵌套 <div>。
+        // 之前这里全用 <div> 会被浏览器强制提前闭合 <p>，导致真实 DOM 和 React 虚拟 DOM
+        // 对不上，出现 hydration 报错。这里统一换成 <span> + display:flex/block 保持视觉不变。
+        <span
           ref={popoverRef}
           style={{
             position: 'absolute',
@@ -160,12 +164,18 @@ export function CitationBadge({
             fontSize: 12,
             boxShadow: '0 4px 12px rgba(0,0,0,0.15)',
             lineHeight: 1.5,
+            display: 'block',
           }}
         >
           {hasTarget ? (
             <>
-              <div
-                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start', gap: 8 }}
+              <span
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'start',
+                  gap: 8,
+                }}
               >
                 <span
                   style={{
@@ -195,14 +205,18 @@ export function CitationBadge({
                 >
                   ×
                 </button>
-              </div>
+              </span>
               {evidence && (
-                <div style={{ fontSize: 11, color: '#555', marginTop: 6 }}>
+                <span style={{ display: 'block', fontSize: 11, color: '#555', marginTop: 6 }}>
                   证据块 [{evidence.evidenceId}]
-                </div>
+                </span>
               )}
-              <div style={{ fontWeight: 600, margin: '6px 0', color: '#222' }}>{title}</div>
-              <div style={{ color: '#888', fontSize: 11, marginBottom: 4 }}>{renderDate(source?.dateInfo)}</div>
+              <span style={{ display: 'block', fontWeight: 600, margin: '6px 0', color: '#222' }}>
+                {title}
+              </span>
+              <span style={{ display: 'block', color: '#888', fontSize: 11, marginBottom: 4 }}>
+                {renderDate(source?.dateInfo)}
+              </span>
               <a
                 href={url}
                 target="_blank"
@@ -218,8 +232,9 @@ export function CitationBadge({
               >
                 {url}
               </a>
-              <div
+              <span
                 style={{
+                  display: 'block',
                   background: evidence ? '#fffdf5' : '#f7f7f7',
                   padding: 8,
                   borderRadius: 4,
@@ -230,16 +245,16 @@ export function CitationBadge({
                 }}
               >
                 {content}
-              </div>
+              </span>
             </>
           ) : (
-            <div style={{ color: '#b71c1c' }}>
+            <span style={{ display: 'block', color: '#b71c1c' }}>
               {chunkMissing
                 ? `⚠️ 证据块 [${label}] 不存在（第 ${index} 份资料本身在资料中，但没有第 ${chunkIndex} 段）。LLM 可能引用错误。`
                 : `⚠️ 来源 [${label}] 不在本次资料中。LLM 可能引用错误。`}
-            </div>
+            </span>
           )}
-        </div>
+        </span>
       )}
     </span>
   );

@@ -45,7 +45,7 @@ pnpm dev
 
 默认模型可通过环境变量覆盖：
 
-- `DEEPSEEK_MODEL`，默认 `deepseek-chat`
+- `DEEPSEEK_MODEL`，默认 `deepseek-v4-pro`
 - `TONGYI_MODEL`，默认 `qwen-plus`
 - `OPENAI_MODEL`，默认 `gpt-4o-mini`
 - `DOUBAO_MODEL`，默认读取 `DOUBAO_ENDPOINT_ID`

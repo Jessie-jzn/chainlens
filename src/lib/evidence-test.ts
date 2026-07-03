@@ -4,8 +4,10 @@
 import assert from 'node:assert/strict';
 import {
   splitEvidenceChunks,
+  capTotalEvidenceChunks,
   formatEvidenceId,
   parseEvidenceId,
+  type EvidenceChunk,
   type EvidenceSourceInput,
 } from './evidence';
 
@@ -128,6 +130,65 @@ function testEvidenceIdRoundTrip() {
   console.log('[PASS] evidenceId 格式化/解析可互相还原，且能识别非法输入');
 }
 
+// 用例 7：未超过总量上限时应原样返回，不做任何裁剪
+function testCapReturnsAllWhenUnderLimit() {
+  const chunks = makeChunks(10);
+  const result = capTotalEvidenceChunks(chunks, 30);
+
+  assert.equal(result.length, 10, '未超过上限时不应裁剪');
+  assert.deepEqual(
+    result.map((c) => c.evidenceId),
+    chunks.map((c) => c.evidenceId),
+    '顺序也应保持不变',
+  );
+
+  console.log('[PASS] 未超过总量上限时原样返回');
+}
+
+// 用例 8：超过总量上限时应按 tier 优先级裁剪（A 全保留，同级内按原顺序保留前面的）
+function testCapPrioritizesHigherTier() {
+  // 10 个 C 级 + 5 个 A 级 + 5 个 B 级，共 20 个，上限设为 8
+  const chunks = [
+    ...makeChunks(10, 'C', 1),
+    ...makeChunks(5, 'A', 11),
+    ...makeChunks(5, 'B', 21),
+  ];
+  const result = capTotalEvidenceChunks(chunks, 8);
+
+  assert.equal(result.length, 8, '裁剪后应恰好等于上限');
+  const tiers = result.map((c) => c.tier);
+  assert.equal(tiers.filter((t) => t === 'A').length, 5, 'A 级应全部保留');
+  assert.equal(tiers.filter((t) => t === 'B').length, 3, 'B 级补足剩余 3 个名额');
+  assert.equal(tiers.filter((t) => t === 'C').length, 0, 'C 级在名额用完后应被裁掉');
+  // B 级里应保留 sourceIndex 靠前（原顺序更早出现）的那几个
+  assert.deepEqual(
+    result.filter((c) => c.tier === 'B').map((c) => c.sourceIndex),
+    [21, 22, 23],
+    '同级内应按原始出现顺序保留靠前的',
+  );
+
+  console.log('[PASS] 超过总量上限时按 tier 优先级裁剪，同级保序');
+}
+
+function makeChunks(
+  count: number,
+  tier: EvidenceChunk['tier'] = 'A',
+  startSourceIndex = 1,
+): EvidenceChunk[] {
+  return Array.from({ length: count }, (_, i) => ({
+    sourceIndex: startSourceIndex + i,
+    chunkIndex: 1,
+    evidenceId: formatEvidenceId(startSourceIndex + i, 1),
+    tier,
+    tierReason: 'test',
+    title: `title-${startSourceIndex + i}`,
+    url: `https://example.com/${startSourceIndex + i}`,
+    text: 'text',
+    startOffset: 0,
+    endOffset: 4,
+  }));
+}
+
 function main() {
   testLongContentSplitsIntoTwoChunks();
   testShortContentOnlyProducesOneChunk();
@@ -135,6 +196,8 @@ function main() {
   testEmptyContentProducesNoChunks();
   testOffsetsMatchOriginalContentPositions();
   testEvidenceIdRoundTrip();
+  testCapReturnsAllWhenUnderLimit();
+  testCapPrioritizesHigherTier();
   console.log('\n全部通过 ✅');
 }
 
