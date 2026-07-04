@@ -1,5 +1,7 @@
 'use client';
 
+import { useEffect, useState } from 'react';
+
 export type Provider =
   | 'deepseek'
   | 'tongyi'
@@ -89,56 +91,65 @@ export function ModelSelector({
   value: Provider;
   onChange: (p: Provider) => void;
 }) {
+  // 翻译类浏览器扩展（如 Relingo）会在 hydration 前改写 DOM，导致 SSR 文本不一致。
+  // 仅在客户端挂载按钮列表，避免无意义的 hydration mismatch。
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+
   return (
     <div style={{ marginBottom: 12 }}>
       <div style={{ fontSize: 13, color: '#444', marginBottom: 6, fontWeight: 600 }}>
         模型选择
       </div>
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        {PROVIDERS.map((p) => {
-          const active = value === p.id;
-          return (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => onChange(p.id)}
-              style={{
-                padding: '8px 12px',
-                fontSize: 12,
-                background: active ? '#000' : '#fff',
-                color: active ? '#fff' : '#444',
-                border: `1px solid ${active ? '#000' : '#ddd'}`,
-                borderRadius: 6,
-                cursor: 'pointer',
-                textAlign: 'left',
-                minWidth: 220,
-                position: 'relative',
-              }}
-              title={p.description}
-            >
-              {p.badge && (
-                <span
-                  style={{
-                    position: 'absolute',
-                    top: 4,
-                    right: 4,
-                    fontSize: 9,
-                    padding: '1px 5px',
-                    background: p.badgeColor,
-                    color: '#fff',
-                    borderRadius: 3,
-                    fontWeight: 600,
-                  }}
-                >
-                  {p.badge}
-                </span>
-              )}
-              <div style={{ fontWeight: 600, marginBottom: 2 }}>{p.name}</div>
-              <div style={{ fontSize: 11, opacity: 0.8 }}>{p.subtitle}</div>
-            </button>
-          );
-        })}
-      </div>
+      {mounted ? (
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          {PROVIDERS.map((p) => {
+            const active = value === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => onChange(p.id)}
+                style={{
+                  padding: '8px 12px',
+                  fontSize: 12,
+                  background: active ? '#000' : '#fff',
+                  color: active ? '#fff' : '#444',
+                  border: `1px solid ${active ? '#000' : '#ddd'}`,
+                  borderRadius: 6,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  minWidth: 220,
+                  position: 'relative',
+                }}
+                title={p.description}
+              >
+                {p.badge && (
+                  <span
+                    style={{
+                      position: 'absolute',
+                      top: 4,
+                      right: 4,
+                      fontSize: 9,
+                      padding: '1px 5px',
+                      background: p.badgeColor,
+                      color: '#fff',
+                      borderRadius: 3,
+                      fontWeight: 600,
+                    }}
+                  >
+                    {p.badge}
+                  </span>
+                )}
+                <div style={{ fontWeight: 600, marginBottom: 2 }}>{p.name}</div>
+                <div style={{ fontSize: 11, opacity: 0.8 }}>{p.subtitle}</div>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <div style={{ minHeight: 72 }} aria-hidden />
+      )}
     </div>
   );
 }

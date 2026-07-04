@@ -11,6 +11,7 @@ import {
   buildDisplaySources,
   countByTier,
   type FlatSource,
+  type OfficialEarningsCheck,
 } from '@/lib/planner';
 import {
   checkCitationIntegrity,
@@ -18,6 +19,11 @@ import {
   mergeVerificationResults,
 } from '@/lib/verifier';
 import { checkFinancialSanity } from '@/lib/financial-sanity';
+import {
+  buildFinancialFactLedger,
+  formatFinancialFactLedgerForPrompt,
+  type FinancialFactLedger,
+} from '@/lib/financial-ledger';
 import { appendDecisionFrameworkSection } from '@/lib/decision-framework';
 import type { ResearchCheckpoint, ResumePhase } from '@/lib/research-checkpoint';
 import type { GradedSource, Tier } from '@/lib/grader';
@@ -57,6 +63,8 @@ type ChatRequestBody = {
   customSkills?: Skill[];
   resumeFrom?: ResumePhase;
   checkpoint?: ResearchCheckpoint;
+  autoVerify?: boolean;
+  autoFramework?: boolean;
 };
 
 function isAbortError(err: unknown): boolean {
@@ -65,6 +73,11 @@ function isAbortError(err: unknown): boolean {
 
 function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+}
+
+function logPerf(label: string, startedAt: number, extra = ''): void {
+  const ms = Math.round(performance.now() - startedAt);
+  console.log(`[perf] ${label}: ${ms}ms${extra ? ` ${extra}` : ''}`);
 }
 
 function resolveSkill(body: ChatRequestBody): {
@@ -90,6 +103,7 @@ function loadCheckpointSources(checkpoint: ResearchCheckpoint): {
   sourcesText: string;
   promptSources: FlatSource[];
   evidenceChunks: EvidenceChunk[];
+  financialLedger: FinancialFactLedger;
 } {
   const sourcesText = checkpoint.sourcesText?.trim() ?? '';
   const promptSources = (checkpoint.sources ?? []).filter(
@@ -99,21 +113,32 @@ function loadCheckpointSources(checkpoint: ResearchCheckpoint): {
   if (!sourcesText || promptSources.length === 0) {
     throw new Error('断点资料不完整，请重新开始研究');
   }
-  return { sourcesText, promptSources, evidenceChunks };
+  const sourceDates = new Map(promptSources.map((s) => [s.globalIndex, s.dateInfo]));
+  const financialLedger = buildFinancialFactLedger(evidenceChunks, sourceDates);
+  return { sourcesText, promptSources, evidenceChunks, financialLedger };
 }
 
 async function runSearchPhase(
+  topic: string,
   subQuestions: SubQuestion[],
   send: (event: SSEEvent) => void,
   signal: AbortSignal,
 ) {
+  const phaseStartedAt = performance.now();
   send({ type: 'status', message: `搜索 ${subQuestions.length} 个子问题并对资料分级...` });
-  const { results, garbageRemoved } = await searchAllSubQuestions(
+  const searchStartedAt = performance.now();
+  const { results, garbageRemoved, wrongCompanyRemoved, officialEarningsCheck } = await searchAllSubQuestions(
+    topic,
     subQuestions,
     (completed, total, latestId) => {
       send({ type: 'search-progress', completed, total, latestId });
     },
+    signal,
   );
+  logPerf('chat.searchAllSubQuestions', searchStartedAt, `topic=${topic} subQuestions=${subQuestions.length}`);
+  if (wrongCompanyRemoved > 0) {
+    send({ type: 'status', message: `已过滤 ${wrongCompanyRemoved} 条非目标公司资料` });
+  }
   if (garbageRemoved > 0) {
     send({ type: 'status', message: `已过滤 ${garbageRemoved} 条乱码资料` });
   }
@@ -124,11 +149,25 @@ async function runSearchPhase(
   send({ type: 'graded', tierCounts, filteredCount: tierCounts.D });
   throwIfAborted(signal);
 
+  const formatStartedAt = performance.now();
   const deduped = dedupeSourcesByUrl(filtered);
   const formatted = formatEvidenceForPrompt(deduped);
+  const sourceDates = new Map(formatted.flatSources.map((s) => [s.globalIndex, s.dateInfo]));
+  const ledger = buildFinancialFactLedger(formatted.evidenceChunks, sourceDates);
+  const ledgerText = formatFinancialFactLedgerForPrompt(ledger);
+  const sourcesText = ledgerText ? `${ledgerText}\n\n${formatted.text}` : formatted.text;
+  logPerf(
+    'chat.formatEvidence',
+    formatStartedAt,
+    `sources=${formatted.flatSources.length} chunks=${formatted.evidenceChunks.length}`,
+  );
+  logPerf('chat.searchPhaseTotal', phaseStartedAt);
   return {
     ...formatted,
+    text: sourcesText,
     displaySources: buildDisplaySources(results, formatted.flatSources),
+    officialEarningsCheck,
+    financialLedger: ledger,
   };
 }
 
@@ -142,6 +181,7 @@ async function runGeneratePhase(
   send: (event: SSEEvent) => void,
   partialReport = '',
 ): Promise<string> {
+  const startedAt = performance.now();
   send({
     type: 'status',
     message: partialReport.trim() ? '从断点继续生成报告...' : '生成报告中...',
@@ -170,6 +210,7 @@ async function runGeneratePhase(
     send({ type: 'delta', text: chunk });
   }
   send({ type: 'report-done' });
+  logPerf('chat.generatePhase', startedAt, `chars=${fullReport.length}`);
   return fullReport;
 }
 
@@ -177,17 +218,20 @@ async function runVerifyPhase(
   fullReport: string,
   promptSources: FlatSource[],
   evidenceChunks: EvidenceChunk[],
+  financialLedger: FinancialFactLedger | undefined,
   send: (event: SSEEvent) => void,
   signal: AbortSignal,
 ): Promise<void> {
+  const startedAt = performance.now();
   throwIfAborted(signal);
   send({ type: 'status', message: 'citation 完整性检查 + 抽样核查...' });
   try {
     const integrity = checkCitationIntegrity(fullReport, promptSources, evidenceChunks);
     const sampled = await sampleVerifyReport(fullReport, promptSources, evidenceChunks);
-    const sanity = checkFinancialSanity(fullReport);
+    const sanity = checkFinancialSanity(fullReport, financialLedger);
     const verification = mergeVerificationResults(integrity, sampled, sanity);
     send({ type: 'verification', result: verification, mode: 'quick' });
+    logPerf('chat.verifyPhase', startedAt, `checked=${verification.totalChecked}`);
   } catch (err) {
     if (isAbortError(err)) throw err;
     const msg = err instanceof Error ? err.message : '核查异常';
@@ -212,11 +256,13 @@ async function runFrameworkPhase(
   signal: AbortSignal,
 ): Promise<void> {
   if (skill.id !== 'company-research') return;
+  const startedAt = performance.now();
   throwIfAborted(signal);
   send({ type: 'status', message: '生成决策参考框架...' });
   try {
     const section = await appendDecisionFrameworkSection(fullReport);
     if (section) send({ type: 'delta', text: section });
+    logPerf('chat.frameworkPhase', startedAt, `appended=${Boolean(section)}`);
   } catch (err) {
     if (isAbortError(err)) throw err;
     console.warn('[decision-framework] 生成失败:', err);
@@ -246,6 +292,7 @@ export async function POST(req: Request) {
       };
 
       try {
+        const requestStartedAt = performance.now();
         throwIfAborted(signal);
         const { skill, topic, subQuestions } = resolveSkill(body);
 
@@ -266,14 +313,18 @@ export async function POST(req: Request) {
         let sourcesText = '';
         let promptSources: FlatSource[] = [];
         let evidenceChunks: EvidenceChunk[] = [];
+        let officialEarningsCheck: OfficialEarningsCheck | undefined;
+        let financialLedger: FinancialFactLedger | undefined;
         let fullReport = checkpoint?.partialReport ?? '';
 
         const runSearch = !resumeFrom || resumeFrom === 'search';
         if (runSearch) {
-          const searched = await runSearchPhase(subQuestions, send, signal);
+          const searched = await runSearchPhase(topic, subQuestions, send, signal);
           sourcesText = searched.text;
           promptSources = searched.flatSources;
           evidenceChunks = searched.evidenceChunks;
+          officialEarningsCheck = searched.officialEarningsCheck;
+          financialLedger = searched.financialLedger;
           send({
             type: 'sources',
             sources: searched.displaySources,
@@ -284,9 +335,16 @@ export async function POST(req: Request) {
             send({ type: 'error', message: '过滤后没有可用资料（A/B/C 级），无法生成报告' });
             return;
           }
+          if (officialEarningsCheck && !officialEarningsCheck.ready) {
+            send({
+              type: 'error',
+              message: officialEarningsCheck.message ?? 'latest-earnings 缺少官方 IR/SEC 主源，已停止生成',
+            });
+            return;
+          }
           fullReport = '';
         } else if (checkpoint) {
-          ({ sourcesText, promptSources, evidenceChunks } = loadCheckpointSources(checkpoint));
+          ({ sourcesText, promptSources, evidenceChunks, financialLedger } = loadCheckpointSources(checkpoint));
         }
 
         const runGenerate =
@@ -304,19 +362,27 @@ export async function POST(req: Request) {
             send,
             partial,
           );
+          const ruleSanity = checkFinancialSanity(fullReport, financialLedger);
+          if (ruleSanity.issuesFound > 0) {
+            send({ type: 'verification', result: ruleSanity, mode: 'quick' });
+          }
         } else if (!fullReport.trim()) {
           send({ type: 'error', message: '断点缺少报告正文，请从生成阶段继续' });
           return;
         }
 
-        const runVerify = !resumeFrom || resumeFrom !== 'framework';
+        const runVerify = resumeFrom === 'verify' || body.autoVerify === true;
         if (runVerify) {
-          await runVerifyPhase(fullReport, promptSources, evidenceChunks, send, signal);
+          await runVerifyPhase(fullReport, promptSources, evidenceChunks, financialLedger, send, signal);
         }
 
-        await runFrameworkPhase(skill, fullReport, send, signal);
+        const runFramework = resumeFrom === 'framework' || body.autoFramework === true;
+        if (runFramework) {
+          await runFrameworkPhase(skill, fullReport, send, signal);
+        }
 
         throwIfAborted(signal);
+        logPerf('chat.requestTotal', requestStartedAt, `topic=${topic}`);
         send({ type: 'done' });
       } catch (err) {
         if (isAbortError(err) || signal.aborted) return;

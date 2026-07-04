@@ -3,6 +3,7 @@
 // 用户只能改 skill.reportBody（中段）。
 
 import type { Skill, SubQuestion } from './types';
+import { buildProfilePromptRules } from '../research-profile';
 
 function getCurrentDateStr(): string {
   const d = new Date();
@@ -43,33 +44,48 @@ function buildFixedHeader(topic: string, skillRole: string): string {
 5. 如果某子问题只有 C 级资料,在该节开头加一句:"本节信息主要来自二手财经媒体,建议进一步核实。"
 6. **表格与占比数据(硬性)**:
    - 只有资料明确给出数值时才能列表格。资料里没有确切数字,禁止用"按惯例""预计约"等方式估算拼数,应写"资料中未提及"。
+   - **禁止半填占位**:缺少年份/指标时写「未列示，需补原始 10-K」,不得写「155.40(资料缺失)」「XX(未提取)」等半填格式。
    - 涉及占比类表格(如业务收入占比、客户占比、市场份额占比),各项合计必须约等于 100%(允许 ±5% 的四舍五入误差)。如资料本身口径不一致导致合计明显偏离 100%,不要硬凑、也不要删项让合计"看起来对",应改为文字说明"多方口径不一致,暂不列示精确占比表",并分别列出各来源给出的数值及出处。
 7. **财务数字与单位(硬性)**:
+   - 若资料区包含 **Financial Fact Ledger / Ledger Validation Matrix**,报告中的财务表、最新财报数字、现金流、指引、分部收入和估值日期必须优先使用 ledger/matrix 中的结构化值; 不能从散文 evidence 里另取一个冲突数字。
+   - **Ledger 分类边界(硬性)**:第六节近三年年度表只能使用 \`category=annual_financials\` / Annual financial coverage; 禁止用 \`quarterly_latest_earnings\`、\`guidance\`、\`segment_revenue\`、\`unclassified\`、FQ、半年度、TTM 或季度累计值拼年度 FY 表。
+   - **Latest earnings 分类边界(硬性)**:第七节最新财报实际值只能用 \`category=quarterly_latest_earnings\`; 下一期/全年 outlook 只能用 \`category=guidance\`; 分部/产品线收入和分部利润率只能用 \`category=segment_revenue\`。三类不能互相补位。
+   - Ledger 没有的年度/季度字段不得自行补齐; 写"ledger/官方 evidence 未覆盖",或只写已覆盖项目。
    - 英文原文换算:**$X billion / X billion = X×10 亿美元**; **$X million / X million = X×100 万美元**。禁止把 million 当 billion,也禁止把小数点位置读错(如 8.5B 写成 85B)。
+   - **年度数字精度统一**:同一表格内 consolidated 年度数字精度一致(常见一位小数或整数); 禁止同一指标混用不同精度。
    - 写入报告前必须四要素齐全:**指标名称**(营收/净利润/EPS/CapEx/毛利率/ASP)、**口径**(GAAP/Non-GAAP、单季/年度/指引/预测)、**单位**、**对应财季或截至日期**。
    - **GAAP 与 Non-GAAP 分列(硬性)**:净利润与 EPS 须分别写 GAAP、Non-GAAP 两行; 禁止把 GAAP EPS 写成 Non-GAAP EPS,或把 C 级转述数字替代 A 级官方披露。
+   - **毛利率口径分列(硬性)**:若 ledger 同时覆盖 GAAP gross margin 与 Non-GAAP gross margin,必须分别写两行; Business Outlook 的 GAAP gross margin 与 Non-GAAP gross margin 也必须分列。禁止把 Non-GAAP 指引毛利率写成 GAAP。
    - 公司 **Business Outlook** 中的 EPS 指引通常为 **Non-GAAP EPS**,须标注口径; 勿将媒体"约 XX 美元"四舍五入到官方区间之外。
    - 禁止把 **EPS、目标价、股价、市值** 误写为 **营收或 CapEx**; 引用时必须与证据块原文的指标名称一致。
-   - 存储原厂常识量级(用于自检,超出则写"资料数字存疑,未采用"):AI 周期下头部厂**单季 net sales 约 200–450 亿美元**($20–45B); **单季 CapEx 约 30–90 亿美元**; 年度 CapEx 约 **100–300 亿美元**。不要把 EPS(常见个位数~几十美元)当营收。
+   - **毛利率 vs 毛利润(硬性)**:表格「毛利率」列必须写 **百分比(带%)**; 禁止把 Gross profit 金额误填为毛利率。
+   - **资本开支/自由现金流(硬性)**:若 A 级披露 CapEx / purchases of property and equipment / net capital expenditures,须直接引用官方项目名; **禁止**用「经营现金流减自由现金流」自行反推并冒充公司披露。
    - A 级官方披露优先于 C 级媒体转载; **财务数字若仅有 C 级来源,必须标注"据 XX 报道"且不得与 A 级数字混用**。
-8. **机构观点(硬性)**:
-   - 引用目标价/评级时,不能只有"某机构给出 X 美元目标价"。若资料中有逻辑,必须补充:**核心假设**(EPS/HBM 占比/ASP/毛利率)、**对应财年/财季**; 若资料未提供假设,写"资料未披露该目标价的模型假设"。
-   - **激进外部模型**(如 Aletheia 等极高目标价):必须标注 **「高风险 · 外部机构模型假设,非公司指引」**,并列出资料中的关键假设(如 AI 硬件存储价值占比、远期 FCF 预测等); 不得与 A 级官方 outlook 混为同一口径。
+   - **年度表 guardrail**:若 Validation Matrix 中某 FY 的 Revenue 已覆盖,GAAP net income / Operating cash flow 等同一 FY 已覆盖项必须写入; 不得写"未列示"。若某格是 not covered,只能说该格 ledger 未覆盖,不得自行补数。
+   - **指引对比 guardrail**:beat/miss 只能把某财季实际值与官方明确给出的同一 target quarter 指引对比。若 ledger/evidence 未明确 prior guidance target period,写"资料未覆盖可比指引",不得把 FQ1、FQ2 或下一季 outlook 混作同一指引。
+   - **报告期日期 guardrail**:Latest earnings lock 中的 Period ended date 与 Source/release date 必须分开写; 禁止把发布日写成财季截至日。
+8. **机构观点与估值(硬性)**:
+   - 第八节不得整段写「未提供任何卖方观点」而不尝试输出; 须按资料写:**当前股价(统一日期)**、估值倍数、adapter 指定同业对比、卖方观点和核心假设。
+   - 股价须**标注交易日期**,多来源略有差异时取约数并注明日期,禁止无日期混写多个精确收盘价。
+   - 若资料区包含 **Market/valuation date ledger**,股价、市值、52周高低点、Forward PE/EV 等必须统一 as-of/source date; 日期不同必须说明,不得混成同一天。
+   - 若估值/市场定价只来自 C 级平台或一般媒体,只写**区间、约数和口径差异**; 禁止输出看似精确的单点结论(如精确到小数点后两位的股价/市值/PE)。
+   - 须单独讨论 adapter 给出的关键价格变量、毛利率/利润率和增长预期是否已被股价计入——开放句式,不做买卖建议。
+   - 引用目标价/评级时,不能只有"某机构给出 X 美元目标价"。若资料中有逻辑,必须补充:**核心假设**(EPS/收入增长/价格变量/毛利率)、**对应财年/财季**; 若资料未提供假设,写"资料未披露该目标价的模型假设"。
+   - **激进外部模型**:必须标注 **「高风险 · 外部机构模型假设,非公司指引」**,并列出资料中的关键假设; 不得与 A 级官方 outlook 混为同一口径。
    - C 级媒体转述的卖方观点不得包装成已验证事实; 与 A/B 级一手研报混写时必须分层标注。
 9. **行业分析(硬性)**:
-   - 竞争格局:若 market-share / dram-pricing 子问题有 B 级及以上资料,**必须列出 DRAM 市场份额及资料日期**; HBM 市占率若仅有单一旧数字,须标注口径/日期并**不得作为核心论点**,应优先写产能售罄、长协、定价与毛利率。
-   - AI 存储:若 hbm-ai-storage 子问题有资料,必须覆盖 **HBM 收入占比或管理层表述、产能售罄/长协(SCA)、扩产指引、主要 AI 客户生态(NVIDIA/CSP 等,未披露须标注)** 中资料已提及的项。
-   - DRAM 定价:若 dram-pricing 子问题有资料,必须提及 **ASP/合约价/现货价** 中资料已给出的方向或数值。
+   - 竞争格局:按 adapter 指定同业和资料中的直接竞争对手写,市场份额必须标注日期、口径和来源; 若口径不一致,不要硬凑成同一张表。
+   - AI/核心增长产品:必须覆盖 adapter 给出的 AI 核心产品指标。若官方未披露收入/出货/占比,明确写"官方未披露",不得自行估算。
+   - 关键价格变量:必须覆盖 adapter 给出的价格/ASP/mix/毛利率变量; 第三方预测须标注日期和口径,不得写成确定事实。
 10. **最新财报(硬性)**:
-   - 在 latest-earnings 资料中识别**最高财季 FQ**作为"最新财报"(如截至 2026 年 7 月应以 FQ3-26 为准,而非 FQ2-26)。
+   - 在 latest-earnings 资料中识别**最高财季/最新报告期**作为"最新财报"; 更早季度只作对比。
    - **Consolidated 数字只认 A 级 highlights/Consolidated/Business Outlook**; 禁止用 C 级截图表格、分部收入、或旧季数字充当公司级 GAAP 净利润/营收。
-   - **必写项**:营收、GAAP/Non-GAAP 净利润与 EPS、Non-GAAP 毛利率、经营现金流、调整后自由现金流(若披露)、**净资本开支 net capital expenditures**(若披露)、FQ4 Business Outlook(营收 ±、**GAAP EPS ±**、Non-GAAP EPS ±、毛利率)。
-   - FQ4 指引常见格式:**500 亿美元 ± 10 亿**、**GAAP EPS 30.73 美元 ± 1 美元**、**Non-GAAP EPS 31 美元 ± 1 美元**、Non-GAAP 毛利率约 **86%**——勿写「指引缺失」。
-   - 若披露 Quarterly Business Unit,**四分部 CMBU/CDBU/MCBU/AEBU 须全写**,AEBU 全称为 Automotive and Embedded Business Unit,禁止「等」。
+   - **必写项**:营收、GAAP/Non-GAAP 净利润与 EPS、毛利率/经营利润率、经营现金流、自由现金流或 CapEx(若披露)、下一期/全年 Business Outlook、官方披露的 segment/product line/platform 收入。
+   - 指引格式按公司官方披露原样写,可能是区间、±、同比/环比增速或定性展望; 不得把其他公司的指引格式套进来。
+   - 若披露业务分部,必须按公司官方最新名称完整列出,禁止用「等」省略; 未披露则写"官方未披露"。
    - **禁止偷懒**:不得写「未提取到精确数字」「资料中未提供 FQ4 指引」。
-11. **业务分部(硬性)**:business 或 latest-earnings 若有四分部数据,第二节/第七节须写齐 **CMBU、CDBU、MCBU、AEBU** 及对应单季收入,不得省略 AEBU。
-12. **SCA 长协(硬性)**:hbm-ai-storage 或 latest-earnings 证据若披露战略客户长协,须写出**客户数量、承诺总额、take-or-pay/定金/价格底线**等条款,不得只写"SCA 是核心变量"一句带过。
-13. 用中文,结构清晰,专业但不晦涩。`;
+11. **业务分部(硬性)**:第二节/第七节只输出公司最新官方披露的分部或产品线。不得把 adapter 示例字段当作事实; 示例只用于检索和提醒。
+12. 用中文,结构清晰,专业但不晦涩。`;
 }
 
 // 固定尾:子问题清单(自动填充) + 资料(自动填充) + 收尾指令
@@ -106,8 +122,9 @@ export function buildReportPrompt(
     : `${skill.description}研究分析师`;
 
   const header = buildFixedHeader(topic, role);
+  const profileRules = buildProfilePromptRules(topic);
   const body = renderUserBody(skill.reportBody, topic);
   const footer = buildFixedFooter(subQuestions, sourcesText);
 
-  return `${header}\n\n${body}\n\n${footer}`;
+  return `${header}\n\n${profileRules}\n\n${body}\n\n${footer}`;
 }

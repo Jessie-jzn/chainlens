@@ -110,6 +110,15 @@ function extractDomain(url: string): string {
 
 // 规则分级：能命中白名单的直接返回，否则返回 null（交给 LLM）
 function gradeByRule(url: string): { tier: Tier; reason: string; domain: string } | null {
+  try {
+    const hostname = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+    if (/^(investors?|ir)\./.test(hostname)) {
+      return { tier: 'A', reason: '公司投资者关系官网', domain: hostname };
+    }
+  } catch {
+    // fall through to normal domain matching
+  }
+
   const domain = extractDomain(url);
   const hit = DOMAIN_TIERS[domain];
   if (hit) return { ...hit, domain };

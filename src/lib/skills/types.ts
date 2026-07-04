@@ -2,6 +2,8 @@
 // 运行时由 prompt-builder.ts 把数据"渲染"成完整 prompt 调用 LLM。
 
 import type { TimeRange } from '../search';
+import type { ResearchProfileId } from '../research-profile';
+import { detectResearchProfile } from '../research-profile';
 
 // 子问题模板。questionTemplate 和 searchQueryTemplate 用 {topic} 占位符,
 // 运行时被替换成真实研究主题。
@@ -22,6 +24,8 @@ export type SubQuestionTemplate = {
   officialMaxResults?: number;
   // 进入最终 prompt 前的证据块保底预算，避免高优先级子问题被全局 cap 挤掉。
   evidenceBudget?: number;
+  // 子问题适用的公司画像。未配置表示所有公司类型都适用。
+  profiles?: ResearchProfileId[];
   required: boolean;
   timeRange: TimeRange;
 };
@@ -69,5 +73,8 @@ export function renderSubQuestion(template: SubQuestionTemplate, topic: string):
 }
 
 export function renderAllSubQuestions(skill: Skill, topic: string): SubQuestion[] {
-  return skill.subQuestions.map((t) => renderSubQuestion(t, topic));
+  const profile = detectResearchProfile(topic);
+  return skill.subQuestions
+    .filter((t) => !t.profiles || t.profiles.includes(profile.id))
+    .map((t) => renderSubQuestion(t, topic));
 }

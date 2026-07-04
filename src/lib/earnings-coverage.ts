@@ -7,28 +7,33 @@ import { isLikelyBalanceSheetWindow, scoreFinancialWindow } from './official-con
 export type EarningsCoverageField =
   | 'revenue'
   | 'gaap_net_income'
+  | 'gaap_eps'
   | 'non_gaap_eps'
   | 'gross_margin'
   | 'operating_cash_flow'
   | 'adjusted_fcf'
-  | 'outlook_revenue'
-  | 'outlook_eps'
+  | 'net_capex'
+  | 'guidance'
   | 'business_segments';
 
 const FIELD_PATTERNS: Record<EarningsCoverageField, RegExp> = {
-  revenue: /(?:net sales were|revenue of|net sales of)\s+\$?[\d,.]+\s*billion/i,
+  revenue: /(?:net sales were|revenue of|net sales of)\s+\$?[\d,.]+\s*(?:billion|million)/i,
   gaap_net_income: /gaap net income[^.\n]{0,120}?\$[\d,.]+\s*billion/i,
+  gaap_eps:
+    /(?:^|[^-\w])GAAP(?:\s+diluted)?\s+EPS[^.\n]{0,80}?\$?[\d,.]+|(?:^|[^-\w])GAAP net income[\s\S]{0,260}?(?:diluted earnings per share|per diluted share)[^.\n]{0,80}?\$?[\d,.]+/i,
   non_gaap_eps:
-    /non-gaap net income[^.\n]{0,160}?\$[\d,.]+\s*(?:per|per diluted share)|non-gaap eps[^.\n]{0,40}?\$?[\d.]+/i,
-  gross_margin: /non-gaap gross margin[^.\n]{0,60}?\d+(?:\.\d+)?%/i,
-  operating_cash_flow: /operating cash flow[^.\n]{0,80}?\$[\d,.]+\s*billion/i,
-  adjusted_fcf: /adjusted free cash flow[^.\n]{0,80}?\$[\d,.]+\s*billion/i,
-  outlook_revenue:
-    /business outlook[^.\n]{0,200}?net sales[^.\n]{0,80}?(?:\$[\d,.]+\s*billion|plus or minus|\u00B1)/i,
-  outlook_eps:
-    /business outlook[^.\n]{0,300}?(?:non-gaap eps|gaap eps|diluted earnings per share)[^.\n]{0,80}?(?:\$[\d.]+|plus or minus|\u00B1)/i,
+    /non-gaap(?:\s+diluted)?\s+EPS[^.\n]{0,80}?\$?[\d,.]+|non-gaap net income[\s\S]{0,260}?(?:diluted earnings per share|per diluted share)[^.\n]{0,80}?\$?[\d,.]+/i,
+  gross_margin: /(?:non-gaap\s+)?gross margin[^.\n]{0,80}?\d+(?:\.\d+)?%/i,
+  operating_cash_flow:
+    /(?:operating cash flow|cash provided by operating activities)[^.\n]{0,100}?\$[\d,.]+\s*(?:billion|million)/i,
+  adjusted_fcf:
+    /(?:adjusted free cash flow|free cash flow)[^.\n]{0,100}?\$[\d,.]+\s*(?:billion|million)/i,
+  net_capex:
+    /(?:net capital expenditures|capital expenditures)[^.\n]{0,100}?\$[\d,.]+\s*(?:billion|million)/i,
+  guidance:
+    /(?:business outlook|guidance)[\s\S]{0,700}?(?:net sales|revenue|gross margin|EPS|earnings per share|plus or minus|\u00B1)/i,
   business_segments:
-    /(?:quarterly business unit|CMBU|CDBU|MCBU|AEBU)[^.\n]{0,120}?\$[\d,.]+\s*billion/i,
+    /(?:quarterly business unit|business unit financial results|segment revenue|revenue by (?:segment|platform|business unit)|CMBU|CDBU|MCBU|AEBU|Data Center|Gaming|Automotive|Client|Embedded|HPC|Smartphone|IoT)[\s\S]{0,1600}?\$[\d,.]+\s*(?:billion|million)/i,
 };
 
 const BALANCE_SHEET_ONLY =
@@ -52,30 +57,36 @@ export type EarningsCoverageReport = {
 
 const REQUIRED_FIELDS: EarningsCoverageField[] = [
   'revenue',
-  'gaap_net_income',
+  'gaap_eps',
   'non_gaap_eps',
   'gross_margin',
-  'outlook_revenue',
-  'outlook_eps',
+  'operating_cash_flow',
+  'adjusted_fcf',
+  'net_capex',
+  'guidance',
+  'business_segments',
 ];
 
-export function assessEarningsEvidenceCoverage(
-  chunks: EvidenceChunk[],
-): EarningsCoverageReport {
-  const blob = chunks.map((c) => c.text).join('\n');
+function normalizeCoverageText(text: string): string {
+  return text
+    .replace(/\r\n/g, '\n')
+    .replace(/\$(\d+)\.\s+(\d+)/g, '$$$1.$2')
+    .replace(/(\d)\.\s+(\d)/g, '$1.$2')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function assessEarningsTextCoverage(text: string): EarningsCoverageReport {
+  const blob = normalizeCoverageText(text);
   const covered: EarningsCoverageField[] = [];
-  const missing: EarningsCoverageField[] = [];
 
   for (const [field, pattern] of Object.entries(FIELD_PATTERNS) as Array<
     [EarningsCoverageField, RegExp]
   >) {
     if (pattern.test(blob)) covered.push(field);
-    else missing.push(field);
   }
 
-  const balanceSheetOnly =
-    chunks.length > 0 &&
-    chunks.every((c) => isLikelyBalanceSheetWindow(c.text) || scoreFinancialWindow(c.text) < 3);
+  const balanceSheetOnly = Boolean(blob) && (isLikelyBalanceSheetWindow(blob) || scoreFinancialWindow(blob) < 3);
 
   const hasAnyIncomeStatement = INCOME_STATEMENT_SIGNAL.test(blob);
 
@@ -91,20 +102,38 @@ export function assessEarningsEvidenceCoverage(
   };
 }
 
+export function assessEarningsEvidenceCoverage(
+  chunks: EvidenceChunk[],
+): EarningsCoverageReport {
+  const blob = chunks.map((c) => c.text).join('\n');
+  const report = assessEarningsTextCoverage(blob);
+  return {
+    ...report,
+    balanceSheetOnly:
+      chunks.length > 0 &&
+      chunks.every((c) => isLikelyBalanceSheetWindow(c.text) || scoreFinancialWindow(c.text) < 3),
+  };
+}
+
+export function hasRequiredLatestEarningsCoverage(report: EarningsCoverageReport): boolean {
+  return report.missing.length === 0 && report.hasAnyIncomeStatement && !report.balanceSheetOnly;
+}
+
 export function formatEarningsCoverageWarning(report: EarningsCoverageReport): string | null {
-  if (report.coverageRatio >= 0.67 && report.hasAnyIncomeStatement && !report.balanceSheetOnly) {
+  if (hasRequiredLatestEarningsCoverage(report)) {
     return null;
   }
 
   const missingLabels: Record<EarningsCoverageField, string> = {
     revenue: '单季营收(Revenue/net sales)',
     gaap_net_income: 'GAAP 净利润',
+    gaap_eps: 'GAAP EPS',
     non_gaap_eps: 'Non-GAAP EPS',
-    gross_margin: 'Non-GAAP 毛利率',
+    gross_margin: '毛利率 Gross margin',
     operating_cash_flow: '经营现金流',
     adjusted_fcf: '调整后自由现金流',
-    outlook_revenue: 'FQ4 营收指引',
-    outlook_eps: 'FQ4 EPS 指引',
+    net_capex: '净资本开支 Net capital expenditures',
+    guidance: '下一财季/期间 Guidance',
     business_segments: '四分部收入',
   };
 

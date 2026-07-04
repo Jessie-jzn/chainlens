@@ -30,6 +30,7 @@ export type SearchOptions = {
   // 对 SEC 10-K / 年报这类长文档很关键——摘要往往只覆盖开头，抓不到分部营收/客户集中度等深处内容。
   // 默认关闭：全文抓取更贵更慢，只在"官方优先"检索里按需开启。
   includeRawContent?: boolean;
+  signal?: AbortSignal;
 };
 
 type TavilyTimeParams = {
@@ -79,6 +80,7 @@ export async function tavilySearch(
     searchDepth = 'basic',
     timeRange = 'year',
     includeRawContent = false,
+    signal,
   } = options;
 
   const body: Record<string, unknown> = {
@@ -105,6 +107,7 @@ export async function tavilySearch(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
 
   if (!res.ok) {

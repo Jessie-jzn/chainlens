@@ -2,10 +2,35 @@
 // 跑: pnpm exec tsx src/lib/planner-test.ts
 
 import assert from 'node:assert/strict';
-import { filterFreshResultsForTimeRange, mergeOfficialFirst, dedupeSourcesByUrl, filterToLatestFiscalQuarter, fiscalQuarterScoreForSource, rankEarningsSources, detectLatestFiscalQuarterLabel } from './planner';
+import {
+  filterFreshResultsForTimeRange,
+  mergeOfficialFirst,
+  dedupeSourcesByUrl,
+  dedupeAndCurateRawSources,
+  filterForLLM,
+  formatEvidenceForPrompt,
+  filterToLatestFiscalQuarter,
+  fiscalQuarterScoreForSource,
+  rankEarningsSources,
+  prioritizeEarningsReleaseSources,
+  detectLatestFiscalQuarterLabel,
+  filterSourcesForTargetCompany,
+  assessOfficialLatestEarningsSources,
+  isOfficialEarningsSource,
+  type SubQuestionResult,
+} from './planner';
+import {
+  curateOfficialContentWindows,
+  formatCuratedWindowsText,
+  EARNINGS_CURATE_OPTIONS,
+  isLikelyEarningsRelease,
+} from './official-content';
 import type { SearchResult } from './search';
 import type { GradedSource } from './grader';
 import type { SubQuestion } from './skills/types';
+import { renderAllSubQuestions } from './skills/types';
+import { companyResearchSkill } from './skills/company-research';
+import type { EvidenceChunk } from './evidence';
 
 function makeResult(overrides: Partial<SearchResult> = {}): SearchResult {
   return {
@@ -102,6 +127,51 @@ function testKeepsUndatedSources() {
   assert.equal(fresh.length, 1, '完全无日期信号的资料应保留给后续分级/证据判断');
 
   console.log('[PASS] 无日期资料不会被本地时效过滤误杀');
+}
+
+function testFiltersWrongCompanySecFiling() {
+  const sources = [
+    makeResult({
+      title: 'mu-20251127',
+      url: 'https://www.sec.gov/Archives/edgar/data/723125/000072312525000046/mu-20251127.htm',
+      content: 'Micron Technology SEC filing.',
+    }),
+    makeResult({
+      title: 'NVIDIA Form 10-Q',
+      url: 'https://www.sec.gov/Archives/edgar/data/1045810/000104581026000123/nvda-20260426.htm',
+      content: 'NVIDIA quarterly report.',
+    }),
+  ];
+
+  const filtered = filterSourcesForTargetCompany('NVDA', sources);
+
+  assert.equal(filtered.kept.length, 1, 'NVDA 研究中应只保留 NVIDIA 自己的 SEC 文件');
+  assert.equal(filtered.kept[0].url, sources[1].url);
+  assert.equal(filtered.removed.length, 1, 'MU 的 SEC CIK 723125 应被识别为非目标公司');
+  assert.equal(filtered.removed[0].url, sources[0].url);
+
+  console.log('[PASS] 目标公司过滤会剔除混入的其他公司 SEC 文件');
+}
+
+function testCompanyResearchRoutesByIndustryAdapter() {
+  const muIds = renderAllSubQuestions(companyResearchSkill, 'MU').map((q) => q.id);
+  const nvdaIds = renderAllSubQuestions(companyResearchSkill, 'NVDA').map((q) => q.id);
+  const tsmcIds = renderAllSubQuestions(companyResearchSkill, 'TSMC').map((q) => q.id);
+  const asmlIds = renderAllSubQuestions(companyResearchSkill, 'ASML').map((q) => q.id);
+  const cdnsIds = renderAllSubQuestions(companyResearchSkill, 'CDNS').map((q) => q.id);
+  const intcIds = renderAllSubQuestions(companyResearchSkill, 'INTC').map((q) => q.id);
+
+  assert.ok(muIds.includes('hbm-ai-storage'), 'MU 应进入 memory 专属 HBM/存储问题');
+  assert.ok(!muIds.includes('ai-chip-platform'), 'MU 不应进入 GPU/Fabless 专属问题');
+  assert.ok(nvdaIds.includes('ai-chip-platform'), 'NVDA 应进入 GPU/Fabless 专属问题');
+  assert.ok(!nvdaIds.includes('hbm-ai-storage'), 'NVDA 不应进入 memory 专属 HBM 收入问题');
+  assert.ok(tsmcIds.includes('foundry-operations'), 'TSMC 应进入 foundry 专属问题');
+  assert.ok(!tsmcIds.includes('hbm-ai-storage'), 'TSMC 不应进入 memory 专属问题');
+  assert.ok(asmlIds.includes('equipment-cycle'), 'ASML 应进入 equipment 专属问题');
+  assert.ok(cdnsIds.includes('eda-ip-model'), 'CDNS 应进入 EDA 专属问题');
+  assert.ok(intcIds.includes('idm-operations'), 'INTC 应进入 IDM 专属问题');
+
+  console.log('[PASS] Company Research 按 Industry Adapter 路由子问题');
 }
 
 // 用例 6：中文日期也应参与 12 个月过滤
@@ -303,6 +373,132 @@ function testFqDashFormatScoresHighest() {
   console.log('[PASS] FQ{n}-{yy} 格式识别与最新财季标签');
 }
 
+function attachGrade(source: SearchResult): GradedSource {
+  return {
+    ...source,
+    tier: 'A',
+    tierReason: '美国 SEC',
+    domain: 'sec.gov',
+  };
+}
+
+/** 优化前：各子问题独立 curate（保留 rawContent）→ 分级 → dedupeSourcesByUrl → formatEvidenceForPrompt */
+function runLegacyPromptPipeline(rows: SubQuestionResult[]): ReturnType<typeof formatEvidenceForPrompt> {
+  const perSubQuestionCurated: SubQuestionResult[] = rows.map((row) => ({
+    subQuestion: row.subQuestion,
+    sources: row.sources.map((s) => {
+      const source = s as SearchResult & GradedSource;
+      if (!source.rawContent) return source;
+      const sq = row.subQuestion;
+      const earningsLike =
+        sq.id === 'latest-earnings' ||
+        sq.id === 'hbm-ai-storage' ||
+        isLikelyEarningsRelease(source.title, sq.focusKeywords);
+      const officialWindows = curateOfficialContentWindows(
+        source.rawContent,
+        sq.focusKeywords,
+        source.content,
+        earningsLike ? EARNINGS_CURATE_OPTIONS : undefined,
+        sq.id === 'latest-earnings' || earningsLike,
+      );
+      return attachGrade({
+        title: source.title,
+        url: source.url,
+        content: formatCuratedWindowsText(officialWindows),
+        officialRaw: true,
+        officialWindows,
+        rawContent: source.rawContent,
+        publishedDate: source.publishedDate,
+        score: source.score,
+      });
+    }),
+  }));
+
+  const deduped = dedupeSourcesByUrl(filterForLLM(perSubQuestionCurated));
+  return formatEvidenceForPrompt(deduped);
+}
+
+/** 优化后：dedupeAndCurateRawSources → 分级 → dedupeSourcesByUrl → formatEvidenceForPrompt */
+function runOptimizedPromptPipeline(
+  rows: Array<{ subQuestion: SubQuestion; rawSources: SearchResult[] }>,
+): ReturnType<typeof formatEvidenceForPrompt> {
+  const gradedByUrl = new Map(
+    dedupeAndCurateRawSources(rows).map((source) => [source.url, attachGrade(source)]),
+  );
+  const gradedRows: SubQuestionResult[] = rows.map((row) => ({
+    subQuestion: row.subQuestion,
+    sources: row.rawSources.map((s) => gradedByUrl.get(s.url)!),
+  }));
+  const deduped = dedupeSourcesByUrl(filterForLLM(gradedRows));
+  return formatEvidenceForPrompt(deduped);
+}
+
+function snapshotEvidence(chunks: EvidenceChunk[]) {
+  return chunks.map((c) => ({
+    evidenceId: c.evidenceId,
+    tier: c.tier,
+    text: c.text,
+    url: c.url,
+  }));
+}
+
+function assertPromptPipelineEquivalent(
+  legacy: ReturnType<typeof formatEvidenceForPrompt>,
+  optimized: ReturnType<typeof formatEvidenceForPrompt>,
+) {
+  assert.equal(optimized.text, legacy.text, 'sourcesText 应与优化前 pipeline 一致');
+  assert.deepEqual(
+    snapshotEvidence(optimized.evidenceChunks),
+    snapshotEvidence(legacy.evidenceChunks),
+    'evidenceChunks 应与优化前 pipeline 一致',
+  );
+  assert.equal(optimized.flatSources.length, legacy.flatSources.length, 'flatSources 数量应一致');
+  for (let i = 0; i < legacy.flatSources.length; i++) {
+    assert.equal(optimized.flatSources[i].url, legacy.flatSources[i].url);
+    assert.equal(optimized.flatSources[i].content, legacy.flatSources[i].content);
+    assert.equal(optimized.flatSources[i].rawContent, undefined, '优化后 flatSources 不应带 rawContent');
+  }
+}
+
+// 用例 15：同一 10-K 跨 customers + suppliers 时，优化 pipeline 与旧 pipeline 的 prompt 输出一致
+function testOptimizedPipelineMatchesLegacyForSharedTenK() {
+  const tenKUrl = 'https://www.sec.gov/mu-10k-shared';
+  const rawContent = `intro filler. ${'x'.repeat(900)} customer concentration ten largest customers accounted for 45%. ${'y'.repeat(900)} suppliers raw materials silicon wafers. ${'z'.repeat(900)}`;
+  const rawSource = makeResult({
+    title: 'Micron Form 10-K',
+    url: tenKUrl,
+    content: '10-K summary snippet',
+    rawContent,
+  });
+
+  const rows = [
+    {
+      subQuestion: makeSubQuestion('customers', ['customer concentration', 'ten largest customers']),
+      rawSources: [rawSource],
+    },
+    {
+      subQuestion: makeSubQuestion('suppliers', ['suppliers', 'raw materials', 'silicon wafers']),
+      rawSources: [{ ...rawSource }],
+    },
+  ];
+
+  const legacyRows: SubQuestionResult[] = rows.map((row) => ({
+    subQuestion: row.subQuestion,
+    sources: row.rawSources.map((s) => attachGrade(s)),
+  }));
+
+  const legacy = runLegacyPromptPipeline(legacyRows);
+  const optimized = runOptimizedPromptPipeline(rows);
+
+  assertPromptPipelineEquivalent(legacy, optimized);
+  assert.ok(
+    optimized.text.includes('suppliers') || optimized.text.includes('customer'),
+    '合并 keywords 后 prompt 应同时覆盖客户与供应商窗口',
+  );
+
+  console.log('[PASS] 优化 pipeline 与旧 pipeline 对共享 10-K 的 prompt 输出一致');
+}
+
 function testRankEarningsSourcesPrefersIrOverSlides() {
   const ir = makeResult({
     title: 'Micron Technology Reports Third Quarter Fiscal 2026 Results',
@@ -324,6 +520,91 @@ function testRankEarningsSourcesPrefersIrOverSlides() {
   console.log('[PASS] 业绩来源排序优先 IR/SEC');
 }
 
+function testOfficialEarningsGateRejectsCMedia() {
+  const sq = makeSubQuestion('latest-earnings', ['Revenue', 'Business Outlook']);
+  const cMedia = attachGrade(makeResult({
+    title: 'Public.com earnings recap',
+    url: 'https://public.com/posts/company-earnings-recap',
+    content: 'Revenue of $10.0 billion. Non-GAAP net income of $2.0 billion. Business Outlook net sales of $11.0 billion.',
+  }));
+  cMedia.tier = 'C';
+  cMedia.tierReason = '一般财经媒体';
+  cMedia.domain = 'public.com';
+
+  assert.equal(isOfficialEarningsSource(cMedia), false, 'Public/Robinhood 等资讯页不应被视为官方 IR');
+  const check = assessOfficialLatestEarningsSources([{ subQuestion: sq, sources: [cMedia] }]);
+
+  assert.equal(check?.ready, false);
+  assert.ok(check?.message?.includes('C 级财经媒体'));
+  console.log('[PASS] latest-earnings 官方源闸门拒绝 C 级媒体');
+}
+
+function testPrioritizeKeepsOfficialReleaseWhenCMediaHasMetrics() {
+  const official = makeResult({
+    title: 'Micron Technology Reports Third Quarter Fiscal 2026 Results',
+    url: 'https://investors.micron.com/news-releases/news-release-details/micron-technology-reports-third-quarter-fiscal-2026-results',
+    content: 'Micron Technology announced third quarter fiscal 2026 results.',
+  });
+  const cMedia = makeResult({
+    title: 'Public.com Micron earnings recap',
+    url: 'https://public.com/posts/micron-earnings-recap',
+    content:
+      'Revenue of $41.456 billion. GAAP net income of $28.243 billion. Non-GAAP net income of $28.857 billion. Business Outlook net sales of $50 billion.',
+  });
+
+  const prioritized = prioritizeEarningsReleaseSources([cMedia, official]);
+  assert.ok(prioritized.length >= 1, '官方 IR 业绩页不应因为 C 媒体有完整指标而被清空');
+  assert.equal(prioritized[0].url, official.url);
+
+  console.log('[PASS] C 媒体有指标时仍保留官方 IR 业绩页');
+}
+
+function testOfficialEarningsGateAllowsOfficialReleaseLikeSummary() {
+  const sq = makeSubQuestion('latest-earnings', ['Revenue', 'Business Outlook']);
+  const official = attachGrade(makeResult({
+    title: 'Micron Technology Reports Third Quarter Fiscal 2026 Results',
+    url: 'https://investors.micron.com/news-releases/news-release-details/micron-technology-reports-third-quarter-fiscal-2026-results',
+    content: 'Micron Technology announced third quarter fiscal 2026 results.',
+  }));
+  official.tier = 'A';
+  official.tierReason = '公司投资者关系官网';
+  official.domain = 'investors.micron.com';
+
+  const check = assessOfficialLatestEarningsSources([{ subQuestion: sq, sources: [official] }]);
+  assert.equal(check?.ready, true, 'A 级官方业绩页即使摘要未抽满也应通过官方源闸门');
+
+  console.log('[PASS] official gate 放行 A 级官方业绩页摘要');
+}
+
+function testAnnualFinancialWindowKeepsLongStatementTable() {
+  const filler = ' long table filler '.repeat(80);
+  const annualText =
+    `Annual Report Form 10-K. Consolidated Statements of Operations Years ended 2025 2024 ` +
+    `Net sales 37,378 25,111 GAAP net income 8,539 778 ${filler} ` +
+    `Net cash provided by operating activities 17,530 8,510.`;
+  const source = makeGraded({
+    title: 'Micron 2025 Annual Report Form 10-K',
+    url: 'https://www.sec.gov/Archives/edgar/data/723125/annual-report',
+    content: annualText.slice(0, 300),
+    officialRaw: true,
+    officialWindows: [{ text: annualText, isIntro: false }],
+  });
+
+  const formatted = formatEvidenceForPrompt([
+    {
+      subQuestion: makeSubQuestion('financials', ['Consolidated Statements of Operations']),
+      sources: [source],
+    },
+  ]);
+
+  assert.ok(
+    formatted.evidenceChunks.some((chunk) => /Net cash provided by operating activities 17,530/.test(chunk.text)),
+    '年度财务大表不应被 650 字普通窗口截断',
+  );
+
+  console.log('[PASS] 年度财务长表按大块保留');
+}
+
 function main() {
   testOfficialFirstAndKeepsUnique();
   testDedupesKeepsOfficialVersion();
@@ -333,12 +614,19 @@ function main() {
   testParsesChineseDates();
   testParsesEnglishEarningsDates();
   testFiltersFutureDatedSourcesButKeepsForecasts();
+  testFiltersWrongCompanySecFiling();
+  testCompanyResearchRoutesByIndustryAdapter();
   testDedupesSourcesAcrossSubQuestions();
   testFilterToLatestFiscalQuarter();
   testFiscalScorePrefersTitleOverBody();
   testEarningsFreshnessPrefersHigherFiscalQuarter();
   testFqDashFormatScoresHighest();
   testRankEarningsSourcesPrefersIrOverSlides();
+  testOfficialEarningsGateRejectsCMedia();
+  testPrioritizeKeepsOfficialReleaseWhenCMediaHasMetrics();
+  testOfficialEarningsGateAllowsOfficialReleaseLikeSummary();
+  testAnnualFinancialWindowKeepsLongStatementTable();
+  testOptimizedPipelineMatchesLegacyForSharedTenK();
   console.log('\n全部通过 ✅');
 }
 

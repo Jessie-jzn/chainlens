@@ -36,6 +36,15 @@ export const EARNINGS_CURATE_OPTIONS: Required<CurateOptions> = {
   maxTotalChars: 12000,
 };
 
+// 年度财务窗口：10-K/年报里的利润表、经营现金流和 MD&A 往往不在文档开头。
+// 这里给 financials 子问题一个更宽的窗口，优先保留可抽成年度 ledger 的表格/段落。
+export const ANNUAL_FINANCIAL_CURATE_OPTIONS: Required<CurateOptions> = {
+  introChars: 1200,
+  windowRadius: 1100,
+  maxWindows: 14,
+  maxTotalChars: 14000,
+};
+
 const FINANCIAL_WINDOW_SCORE_PATTERNS: Array<{ pattern: RegExp; weight: number }> = [
   { pattern: /business outlook|plus or minus|\u00B1/i, weight: 6 },
   { pattern: /gaap net income|non-gaap net income/i, weight: 5 },
@@ -91,8 +100,13 @@ export function isLikelyEarningsRelease(title: string, keywords: string[] = []):
 const EARNINGS_METRIC_SECTIONS: Array<{ pattern: RegExp; maxLen: number }> = [
   {
     pattern:
-      /(?:Fiscal Q\d[\s\S]{0,80}highlights|net sales were|Revenue of)[\s\S]{0,1600}?(?:Non-GAAP gross margin|Operating cash flow|Business Outlook|Micron has entered|FORWARD)/i,
+      /(?:Fiscal Q\d[\s\S]{0,80}highlights|net sales were|Revenue of)[\s\S]{0,1600}?(?:Non-GAAP gross margin|Operating cash flow|Business Outlook|strategic customer|supply agreement|FORWARD)/i,
     maxLen: 2000,
+  },
+  {
+    pattern:
+      /(?:quarter|period|three months|fiscal quarter)[\s\S]{0,180}?ended(?:\s+on)?\s+(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2},\s+20\d{2}[\s\S]{0,1400}?(?:Revenue|net sales|GAAP net income|Non-GAAP net income|Business Outlook|$)/i,
+    maxLen: 1800,
   },
   {
     pattern: /GAAP net income[\s\S]{0,700}?(?:Non-GAAP net income|Operating cash flow|Business Outlook|$)/i,
@@ -107,30 +121,30 @@ const EARNINGS_METRIC_SECTIONS: Array<{ pattern: RegExp; maxLen: number }> = [
     maxLen: 600,
   },
   {
-    pattern: /Operating cash flow[\s\S]{0,500}?(?:adjusted free cash flow|Business Outlook|Micron has entered|FORWARD|$)/i,
+    pattern: /Operating cash flow[\s\S]{0,500}?(?:adjusted free cash flow|Business Outlook|strategic customer|supply agreement|FORWARD|$)/i,
     maxLen: 700,
   },
   {
-    pattern: /adjusted free cash flow[\s\S]{0,500}?(?:net capital expenditures|Business Outlook|Quarterly Business Unit|Micron has entered|$)/i,
+    pattern: /adjusted free cash flow[\s\S]{0,500}?(?:net capital expenditures|Business Outlook|Quarterly Business Unit|strategic customer|supply agreement|$)/i,
     maxLen: 650,
   },
   {
-    pattern: /net capital expenditures[\s\S]{0,450}?(?:Business Outlook|Quarterly Business Unit|Micron has entered|$)/i,
+    pattern: /net capital expenditures[\s\S]{0,450}?(?:Business Outlook|Quarterly Business Unit|strategic customer|supply agreement|$)/i,
     maxLen: 550,
   },
   {
     pattern:
-      /net sales of \$[\d.]+ billion plus or minus \$[\d.]+ billion[\s\S]{0,400}?(?:Quarterly Business Unit|Micron has entered|FORWARD|$)/i,
+      /net sales of \$[\d.]+ billion plus or minus \$[\d.]+ billion[\s\S]{0,400}?(?:Quarterly Business Unit|strategic customer|supply agreement|FORWARD|$)/i,
     maxLen: 550,
   },
   {
     pattern:
-      /Business Outlook[\s\S]{0,1400}?(?:Quarterly Business Unit|Micron has entered|CONSOLIDATED|About |FORWARD|$)/i,
+      /Business Outlook[\s\S]{0,1400}?(?:Quarterly Business Unit|strategic customer|supply agreement|CONSOLIDATED|About |FORWARD|$)/i,
     maxLen: 1600,
   },
   {
     pattern:
-      /Quarterly Business Unit Financial Results[\s\S]{0,1800}?(?:Business Outlook|Micron has entered|FORWARD|$)/i,
+      /Quarterly Business Unit Financial Results[\s\S]{0,1800}?(?:Business Outlook|strategic customer|supply agreement|FORWARD|$)/i,
     maxLen: 2000,
   },
   {
@@ -140,7 +154,7 @@ const EARNINGS_METRIC_SECTIONS: Array<{ pattern: RegExp; maxLen: number }> = [
   },
   {
     pattern:
-      /(?:Micron has entered|strategic customer)[\s\S]{0,900}?(?:take-or-pay|take or pay|supply commitment|price floor|$)/i,
+      /(?:strategic customer|supply agreement|long-term supply)[\s\S]{0,900}?(?:take-or-pay|take or pay|supply commitment|price floor|$)/i,
     maxLen: 1000,
   },
 ];
@@ -184,6 +198,57 @@ export function extractEarningsMetricWindows(rawContent: string): string[] {
   return windows;
 }
 
+const ANNUAL_METRIC_SECTIONS: Array<{ pattern: RegExp; maxLen: number }> = [
+  {
+    pattern:
+      /Consolidated Statements? of Operations[\s\S]{0,3200}?(?:Consolidated Statements? of Comprehensive|Consolidated Balance Sheets|Consolidated Statements? of Cash Flows|Notes to Consolidated|$)/i,
+    maxLen: 3400,
+  },
+  {
+    pattern:
+      /Results of Operations[\s\S]{0,3000}?(?:Liquidity and Capital Resources|Financial Condition|Operating Activities|Investing Activities|$)/i,
+    maxLen: 3200,
+  },
+  {
+    pattern:
+      /(?:Years ended|Year ended|Fiscal year)[\s\S]{0,2600}?(?:Net sales|Revenue|Total revenue)[\s\S]{0,1800}?(?:Net income|Net loss|Operating cash flow|$)/i,
+    maxLen: 3600,
+  },
+  {
+    pattern:
+      /(?:Net cash provided by operating activities|cash provided by operating activities|Operating cash flow)[\s\S]{0,1800}?(?:capital expenditures|free cash flow|financing activities|$)/i,
+    maxLen: 2200,
+  },
+  {
+    pattern:
+      /Non-GAAP[\s\S]{0,1800}?(?:net income|gross margin|diluted earnings per share)[\s\S]{0,1800}?(?:GAAP|reconciliation|$)/i,
+    maxLen: 2600,
+  },
+];
+
+export function extractAnnualMetricWindows(rawContent: string): string[] {
+  const text = normalizeExtractedFinancialText(rawContent);
+  if (!text) return [];
+  if (!/annual report|form 10-k|fiscal year|years ended|Consolidated Statements?|Results of Operations/i.test(text)) {
+    return [];
+  }
+
+  const windows: string[] = [];
+  const seen = new Set<string>();
+
+  for (const { pattern, maxLen } of ANNUAL_METRIC_SECTIONS) {
+    const match = pattern.exec(text);
+    if (!match) continue;
+    const slice = match[0].trim().slice(0, maxLen);
+    const key = slice.slice(0, 100);
+    if (seen.has(key) || slice.length < 80) continue;
+    seen.add(key);
+    windows.push(slice);
+  }
+
+  return windows;
+}
+
 // 关键词窗口里常见的广告/导流文案特征（财经聚合页、券商开户页混入正文时）
 const AD_WINDOW_PATTERNS =
   /APY|开户|佣金|扫码下载|moomoo|立即注册|限时优惠|unlock up to|sign up now|download the app/i;
@@ -213,7 +278,9 @@ export function curateOfficialContentWindows(
   const windows = extractKeywordWindows(rest, focusKeywords, windowRadius, maxWindows, prioritizeFinancial);
 
   const metricWindows = prioritizeFinancial
-    ? extractEarningsMetricWindows(text).filter((w) => !isLikelyBalanceSheetWindow(w))
+    ? [...extractEarningsMetricWindows(text), ...extractAnnualMetricWindows(text)].filter(
+        (w) => !isLikelyBalanceSheetWindow(w),
+      )
     : [];
 
   if (metricWindows.length === 0 && windows.length === 0) {

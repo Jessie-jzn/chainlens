@@ -59,6 +59,13 @@ export const EARNINGS_SECTION_CHUNK_OPTIONS: SplitEvidenceOptions = {
   maxChunkChars: 1400,
 };
 
+// 年度财务表/10-K 窗口通常是长表格，普通 650 字窗口容易把 Net sales、Net income、
+// Operating cash flow 切散。保留为较大的单块，交给 Financial Fact Ledger 做结构化抽取。
+export const ANNUAL_FINANCIAL_CHUNK_OPTIONS: SplitEvidenceOptions = {
+  maxChunksPerSource: 12,
+  maxChunkChars: 2600,
+};
+
 export function splitSegmentsAsSingleChunks(
   source: EvidenceSourceInput,
   segments: string[],

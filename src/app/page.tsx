@@ -228,7 +228,7 @@ export default function Home() {
             } else if (event.type === 'report-done') {
               reportDoneRef.current = true;
               phaseRef.current = 'verify';
-              setStatus('报告已生成，轻量核查中...');
+              setStatus('报告已生成');
             } else if (event.type === 'verification') {
               setVerification({ ...event.result, mode: event.mode ?? event.result.mode });
               if (internalSkillIdRef.current === 'company-research') {
@@ -378,7 +378,7 @@ export default function Home() {
         </a>
       </div>
       <p style={{ color: '#666', fontSize: 14 }}>
-        报告生成后自动做 citation 完整性 + 抽样核查；需要时可手动触发深度核查。
+        报告生成后立即返回；需要时可手动触发深度核查。
       </p>
 
       <ModelSelector value={selectedProvider} onChange={setSelectedProvider} />

@@ -1,5 +1,6 @@
 import { tavilySearch, type SearchResult, type SearchOptions, type TimeRange } from './search';
 import { cacheKey, searchCache } from './cache';
+import { detectCompanyIdentity, isSourceForAnotherKnownCompany } from './research-profile';
 
 export async function cachedTavilySearch(
   query: string,
@@ -10,6 +11,7 @@ export async function cachedTavilySearch(
     timeRange = 'year',
     includeRawContent = false,
     searchDepth = 'basic',
+    signal,
   } = options;
   const key = cacheKey(
     'search',
@@ -19,6 +21,7 @@ export async function cachedTavilySearch(
     searchDepth,
     String(includeRawContent),
   );
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   const hit = searchCache.get(key);
   if (hit) return hit.map((r) => ({ ...r }));
 
@@ -33,6 +36,7 @@ import {
   curateOfficialContentWindows,
   formatCuratedWindowsText,
   EARNINGS_CURATE_OPTIONS,
+  ANNUAL_FINANCIAL_CURATE_OPTIONS,
   isLikelyEarningsRelease,
   scoreFinancialWindow,
   hasEarningsReleaseMetrics,
@@ -45,11 +49,14 @@ import {
   MAX_TOTAL_EVIDENCE_CHUNKS,
   OFFICIAL_RAW_CHUNK_OPTIONS,
   EARNINGS_SECTION_CHUNK_OPTIONS,
+  ANNUAL_FINANCIAL_CHUNK_OPTIONS,
   type EvidenceChunk,
 } from './evidence';
 import {
   assessEarningsEvidenceCoverage,
+  assessEarningsTextCoverage,
   formatEarningsCoverageWarning,
+  hasRequiredLatestEarningsCoverage,
   isHighValueEarningsChunk,
 } from './earnings-coverage';
 import type { SubQuestion } from './skills/types';
@@ -358,6 +365,37 @@ function sortOfficialForSubQuestion(sq: SubQuestion, sources: SearchResult[]): S
   return rankEarningsSources([...sources].sort((a, b) => resultFreshnessScore(b) - resultFreshnessScore(a)));
 }
 
+export function isOfficialEarningsSource(source: SearchResult): boolean {
+  try {
+    const url = new URL(source.url);
+    const host = url.hostname.toLowerCase().replace(/^www\./, '');
+    const path = url.pathname.toLowerCase();
+    if (host === 'sec.gov' || host.endsWith('.sec.gov')) return true;
+    if (/^(investors?|ir)\./.test(host)) return true;
+    if (/\/(?:investor-relations|investors?|ir)\//.test(path) && !/robinhood|public\.com|fool|motley|marketbeat|investing\.com|stocktitan/.test(host)) {
+      return true;
+    }
+  } catch {
+    // fall back to title/content signals below
+  }
+
+  return /investor relations/i.test(source.title) && !/robinhood|public\.com|motley fool|marketbeat|investing\.com|stocktitan/i.test(source.url);
+}
+
+function isOfficialEarningsReleaseLike(source: SearchResult): boolean {
+  if (!isOfficialEarningsSource(source)) return false;
+  const meta = `${source.title} ${source.url}`.toLowerCase();
+  const blob = `${source.rawContent ?? ''}\n${source.content}`;
+  return (
+    hasEarningsReleaseMetrics(blob) ||
+    scoreFinancialWindow(blob) >= 4 ||
+    isLikelyEarningsRelease(source.title) ||
+    /(?:news-release|static-files|8-k|ex-99|earnings|quarter(?:ly)?[-\s].*results|reports[-\s].*results|fiscal[-\s]q[1-4]|third[-\s]quarter|second[-\s]quarter|fourth[-\s]quarter|first[-\s]quarter)/i.test(
+      meta,
+    )
+  );
+}
+
 // 业绩子问题：IR/SEC 一手来源优先，slide 聚合页降权
 export function rankEarningsSources(sources: SearchResult[]): SearchResult[] {
   const scoreSource = (r: SearchResult): number => {
@@ -385,50 +423,189 @@ export function rankEarningsSources(sources: SearchResult[]): SearchResult[] {
   return [...sources].sort((a, b) => scoreSource(b) - scoreSource(a));
 }
 
-function prioritizeEarningsReleaseSources(sources: SearchResult[]): SearchResult[] {
+export function prioritizeEarningsReleaseSources(sources: SearchResult[]): SearchResult[] {
   const ranked = rankEarningsSources(sources);
   const withMetrics = ranked.filter((s) =>
     hasEarningsReleaseMetrics(`${s.rawContent ?? ''}\n${s.content}`),
   );
+  const officialReleaseLike = ranked.filter(isOfficialEarningsReleaseLike);
   if (withMetrics.length > 0) {
-    const irPreferred = withMetrics.filter((s) =>
-      /investors\.[a-z0-9.-]+\/(?:news-release|static-files)|sec\.gov\/archives\/edgar/i.test(s.url),
-    );
-    const pool = irPreferred.length > 0 ? irPreferred : withMetrics;
-    return rankEarningsSources(pool).slice(0, MERGED_MAX_SOURCES);
+    const official = withMetrics.filter(isOfficialEarningsSource);
+    if (official.length > 0) return rankEarningsSources(official).slice(0, MERGED_MAX_SOURCES);
+    if (officialReleaseLike.length > 0) {
+      return rankEarningsSources(officialReleaseLike).slice(0, MERGED_MAX_SOURCES);
+    }
+    return [];
   }
-  return ranked.filter((s) => isLikelyEarningsRelease(s.title)).slice(0, MERGED_MAX_SOURCES);
+  return officialReleaseLike.slice(0, MERGED_MAX_SOURCES);
 }
 
-async function supplementLatestEarningsSources(
+function companySearchTerms(topic: string): string[] {
+  const identity = detectCompanyIdentity(topic);
+  if (!identity) return [topic];
+
+  const terms = [
+    identity.canonical,
+    ...identity.aliases.filter((alias) => !/[\u4e00-\u9fff]/.test(alias)),
+  ];
+  return [...new Set(terms.map((term) => term.trim()).filter(Boolean))].slice(0, 4);
+}
+
+type AnnualCoverageField = 'revenue' | 'gaap_net_income' | 'operating_cash_flow';
+
+const ANNUAL_FIELD_PATTERNS: Record<AnnualCoverageField, RegExp> = {
+  revenue:
+    /(?:net sales|total revenue|net revenue|revenue)[\s\S]{0,260}?(?:20\d{2}[\s\S]{0,80})?(?:\$?\d[\d,.]*\s*(?:billion|million)?|\d[\d,]{3,})/i,
+  gaap_net_income:
+    /(?:^|[^-])(?:GAAP\s+)?net income(?:\s+attributable to [A-Za-z ]+)?[\s\S]{0,260}?(?:\$?\d[\d,.]*\s*(?:billion|million)?|\d[\d,]{3,})/i,
+  operating_cash_flow:
+    /(?:net cash provided by operating activities|cash provided by operating activities|operating cash flow)[\s\S]{0,260}?(?:\$?\d[\d,.]*\s*(?:billion|million)?|\d[\d,]{3,})/i,
+};
+
+function assessAnnualFinancialTextCoverage(text: string): {
+  covered: AnnualCoverageField[];
+  missing: AnnualCoverageField[];
+} {
+  const blob = text.replace(/\s+/g, ' ').trim();
+  const covered = (Object.entries(ANNUAL_FIELD_PATTERNS) as Array<[AnnualCoverageField, RegExp]>)
+    .filter(([, pattern]) => pattern.test(blob))
+    .map(([field]) => field);
+  const required: AnnualCoverageField[] = ['revenue', 'gaap_net_income', 'operating_cash_flow'];
+  return {
+    covered,
+    missing: required.filter((field) => !covered.includes(field)),
+  };
+}
+
+function hasRequiredAnnualFinancialCoverage(text: string): boolean {
+  return assessAnnualFinancialTextCoverage(text).missing.length === 0;
+}
+
+function isLikelyAnnualFinancialSource(source: SearchResult): boolean {
+  const meta = `${source.title} ${source.url}`.toLowerCase();
+  const blob = `${source.rawContent ?? ''}\n${source.content}`;
+  return (
+    isOfficialEarningsSource(source) &&
+    (/10-k|annual report|form 10-k|fiscal 20\d{2} results|full[-\s]year|year[-\s]end|results of operations|consolidated statements/i.test(
+      meta,
+    ) ||
+      hasRequiredAnnualFinancialCoverage(blob) ||
+      /net sales|total revenue|net income|operating cash flow|cash provided by operating activities/i.test(blob))
+  );
+}
+
+async function supplementAnnualFinancialSources(
+  topic: string,
   sq: SubQuestion,
   sources: SearchResult[],
+  signal?: AbortSignal,
 ): Promise<SearchResult[]> {
-  const hasMetrics = sources.some((s) =>
-    hasEarningsReleaseMetrics(`${s.rawContent ?? ''}\n${s.content}`),
-  );
-  if (hasMetrics) return sources;
+  const assessPool = (items: SearchResult[]) => {
+    const officialAnnual = items.filter(isLikelyAnnualFinancialSource);
+    const blob = officialAnnual.map((s) => `${s.rawContent ?? ''}\n${s.content}`).join('\n');
+    return assessAnnualFinancialTextCoverage(blob);
+  };
+
+  const initial = assessPool(sources);
+  if (initial.missing.length === 0) return sources;
+
+  const expandedCompanyQueries = companySearchTerms(topic).flatMap((term) => [
+    `${term} latest annual report 10-K net sales net income operating cash flow SEC`,
+    `${term} latest fiscal year results net sales GAAP net income non-GAAP net income operating cash flow investor relations`,
+    `${term} annual results non-GAAP net income reconciliation gross margin operating cash flow`,
+    `${term} form 10-k consolidated statements of operations net sales net income cash provided by operating activities`,
+  ]);
 
   const retryQueries = [
     sq.officialSearchQuery,
-    `${sq.searchQuery} site:investors OR site:sec.gov earnings release "Business Outlook" "GAAP net income"`,
-    `${sq.searchQuery} investor relations news release fiscal quarter results GAAP non-GAAP EPS`,
+    `${sq.searchQuery} official annual report 10-K net sales net income operating cash flow`,
+    ...expandedCompanyQueries,
   ].filter(Boolean) as string[];
 
   const seen = new Set(sources.map((s) => s.url));
   const supplemental: SearchResult[] = [];
 
-  for (const query of retryQueries) {
-    if (supplemental.some((s) => hasEarningsReleaseMetrics(`${s.rawContent ?? ''}\n${s.content}`))) {
-      break;
-    }
+  for (const query of [...new Set(retryQueries)]) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     try {
       const retry = filterFreshResultsForTimeRange(
         await cachedTavilySearch(query, {
-          maxResults: 6,
+          maxResults: 8,
+          searchDepth: 'advanced',
+          timeRange: sq.officialTimeRange ?? 'year',
+          includeRawContent: true,
+          signal,
+        }),
+        sq.officialTimeRange ?? 'year',
+      );
+      for (const r of retry) {
+        if (seen.has(r.url)) continue;
+        seen.add(r.url);
+        supplemental.push(r);
+      }
+
+      const coverage = assessPool([...supplemental, ...sources]);
+      if (coverage.missing.length === 0) break;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    }
+  }
+
+  if (supplemental.length === 0) return sources;
+  const finalCoverage = assessPool([...supplemental, ...sources]);
+  if (finalCoverage.missing.length > 0) {
+    console.log(`[planner] financials 年度字段仍缺失: ${finalCoverage.missing.join(', ')}`);
+  }
+  return mergeOfficialFirst(supplemental, sources);
+}
+
+async function supplementLatestEarningsSources(
+  topic: string,
+  sq: SubQuestion,
+  sources: SearchResult[],
+  signal?: AbortSignal,
+): Promise<SearchResult[]> {
+  const assessLatestPool = (items: SearchResult[]) => {
+    const latestPool = filterToLatestFiscalQuarterSafe(prioritizeEarningsReleaseSources(items));
+    const blob = latestPool.map((s) => `${s.rawContent ?? ''}\n${s.content}`).join('\n');
+    return {
+      latestPool,
+      coverage: assessEarningsTextCoverage(blob),
+    };
+  };
+
+  const initial = assessLatestPool(sources);
+  if (hasRequiredLatestEarningsCoverage(initial.coverage)) return sources;
+
+  const expandedCompanyQueries = companySearchTerms(topic).flatMap((term) => [
+    `${term} investor relations earnings release latest quarter revenue GAAP non-GAAP EPS Business Outlook`,
+    `${term} reports fiscal quarter results investor relations earnings release`,
+    `${term} SEC 8-K earnings release EX-99.1 latest quarter results`,
+  ]);
+
+  const retryQueries = [
+    sq.officialSearchQuery,
+    `${sq.searchQuery} latest quarterly earnings release investor relations official results "Business Outlook"`,
+    `${sq.searchQuery} investor relations earnings release revenue "GAAP EPS" "Non-GAAP EPS" "gross margin" "operating cash flow" "free cash flow" "capital expenditures" "Business Outlook"`,
+    `${sq.searchQuery} investor relations earnings release "segment revenue" "business unit" "revenue by" CMBU CDBU MCBU AEBU "Data Center" Gaming Automotive Client Embedded`,
+    `${sq.searchQuery} SEC 8-K earnings release "Business Outlook" "capital expenditures" "adjusted free cash flow"`,
+    ...expandedCompanyQueries,
+  ].filter(Boolean) as string[];
+  const uniqueRetryQueries = [...new Set(retryQueries)];
+
+  const seen = new Set(sources.map((s) => s.url));
+  const supplemental: SearchResult[] = [];
+
+  for (const query of uniqueRetryQueries) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    try {
+      const retry = filterFreshResultsForTimeRange(
+        await cachedTavilySearch(query, {
+          maxResults: 8,
           searchDepth: 'advanced',
           timeRange: sq.officialTimeRange ?? sq.timeRange ?? 'year',
           includeRawContent: true,
+          signal,
         }),
         sq.officialTimeRange ?? sq.timeRange ?? 'year',
       );
@@ -437,12 +614,20 @@ async function supplementLatestEarningsSources(
         seen.add(r.url);
         supplemental.push(r);
       }
-    } catch {
+
+      const { coverage } = assessLatestPool([...supplemental, ...sources]);
+      if (hasRequiredLatestEarningsCoverage(coverage)) break;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
       // 补搜失败不阻断主流程
     }
   }
 
   if (supplemental.length === 0) return sources;
+  const finalCoverage = assessLatestPool([...supplemental, ...sources]).coverage;
+  if (!hasRequiredLatestEarningsCoverage(finalCoverage)) {
+    console.log(`[planner] latest-earnings 关键字段仍缺失: ${finalCoverage.missing.join(', ')}`);
+  }
   return mergeOfficialFirst(supplemental, sources);
 }
 
@@ -459,23 +644,166 @@ export type SubQuestionResult = {
 export type SearchAllResult = {
   results: SubQuestionResult[];
   garbageRemoved: number;
+  wrongCompanyRemoved: number;
+  officialEarningsCheck?: OfficialEarningsCheck;
 };
+
+type RawSubQuestionRow = {
+  subQuestion: SubQuestion;
+  rawSources: SearchResult[];
+};
+
+export type OfficialEarningsCheck = {
+  ready: boolean;
+  officialSourceCount: number;
+  cSourceCount: number;
+  message?: string;
+};
+
+export function assessOfficialLatestEarningsSources(
+  results: SubQuestionResult[],
+): OfficialEarningsCheck | undefined {
+  const latest = results.find((r) => r.subQuestion.id === 'latest-earnings');
+  if (!latest) return undefined;
+
+  const official = latest.sources.filter((s) => {
+    if (s.tier !== 'A') return false;
+    if (!isOfficialEarningsSource(s)) return false;
+    const blob = `${s.content}\n${s.rawContent ?? ''}`;
+    return hasEarningsReleaseMetrics(blob) || scoreFinancialWindow(blob) >= 8 || isOfficialEarningsReleaseLike(s);
+  });
+  const cSourceCount = latest.sources.filter((s) => s.tier === 'C').length;
+
+  if (official.length > 0) {
+    return {
+      ready: true,
+      officialSourceCount: official.length,
+      cSourceCount,
+    };
+  }
+
+  return {
+    ready: false,
+    officialSourceCount: 0,
+    cSourceCount,
+    message:
+      cSourceCount > 0
+        ? 'latest-earnings 未通过官方源闸门：最新财报不能主要来自 C 级财经媒体。已尝试补搜官方 IR/SEC/8-K，但未获得 A 级官方业绩源，停止生成。'
+        : 'latest-earnings 未通过官方源闸门：缺少 A 级官方 IR/SEC/8-K 业绩源，停止生成。',
+  };
+}
+
+function curateMergedRawSource(
+  source: SearchResult,
+  keywords: string[],
+  subQuestionIds: Set<string>,
+): SearchResult {
+  if (!source.rawContent) return source;
+
+  const earningsLike =
+    subQuestionIds.has('latest-earnings') ||
+    subQuestionIds.has('hbm-ai-storage') ||
+    isLikelyEarningsRelease(source.title, keywords);
+  const financialStatementsLike = subQuestionIds.has('financials');
+  const curateOptions = earningsLike
+    ? EARNINGS_CURATE_OPTIONS
+    : financialStatementsLike
+      ? ANNUAL_FINANCIAL_CURATE_OPTIONS
+      : undefined;
+  const officialWindows = curateOfficialContentWindows(
+    source.rawContent,
+    keywords,
+    source.content,
+    curateOptions,
+    subQuestionIds.has('latest-earnings') || earningsLike || financialStatementsLike,
+  );
+  const { rawContent: _raw, ...rest } = source;
+  return {
+    ...rest,
+    content: formatCuratedWindowsText(officialWindows),
+    officialRaw: true,
+    officialWindows,
+  };
+}
+
+// 跨子问题按 URL 去重，合并 focusKeywords 后只整理一次 official 全文，并清掉 rawContent。
+export function dedupeAndCurateRawSources(rows: RawSubQuestionRow[]): SearchResult[] {
+  const urlMap = new Map<
+    string,
+    {
+      source: SearchResult;
+      keywords: Set<string>;
+      subQuestionIds: Set<string>;
+    }
+  >();
+
+  for (const row of rows) {
+    for (const s of row.rawSources) {
+      const existing = urlMap.get(s.url);
+      if (!existing) {
+        urlMap.set(s.url, {
+          source: s,
+          keywords: new Set(row.subQuestion.focusKeywords),
+          subQuestionIds: new Set([row.subQuestion.id]),
+        });
+        continue;
+      }
+      for (const kw of row.subQuestion.focusKeywords) {
+        existing.keywords.add(kw);
+      }
+      existing.subQuestionIds.add(row.subQuestion.id);
+      if (s.rawContent && !existing.source.rawContent) {
+        existing.source = { ...existing.source, ...s, rawContent: s.rawContent };
+      } else if ((s.content?.length ?? 0) > (existing.source.content?.length ?? 0)) {
+        existing.source = { ...existing.source, ...s };
+      }
+    }
+  }
+
+  const unique: SearchResult[] = [];
+  for (const [, info] of urlMap) {
+    unique.push(curateMergedRawSource(info.source, [...info.keywords], info.subQuestionIds));
+  }
+  return unique;
+}
+
+export function filterSourcesForTargetCompany(
+  topic: string,
+  sources: SearchResult[],
+): { kept: SearchResult[]; removed: SearchResult[] } {
+  const target = detectCompanyIdentity(topic);
+  if (!target) return { kept: sources, removed: [] };
+
+  const kept: SearchResult[] = [];
+  const removed: SearchResult[] = [];
+  for (const source of sources) {
+    if (isSourceForAnotherKnownCompany(source, target)) removed.push(source);
+    else kept.push(source);
+  }
+  return { kept, removed };
+}
 
 // 并行搜索所有子问题
 export async function searchAllSubQuestions(
+  topic: string,
   subQuestions: SubQuestion[],
   onProgress?: (completed: number, total: number, latestId: string) => void,
+  signal?: AbortSignal,
 ): Promise<SearchAllResult> {
+  const startedAt = performance.now();
   let completed = 0;
   const total = subQuestions.length;
 
+  const fanoutStartedAt = performance.now();
   const results = await Promise.all(
     subQuestions.map(async (sq) => {
       try {
+        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
         const generalRange = sq.timeRange ?? 'year';
         const general = filterFreshResultsForTimeRange(await cachedTavilySearch(sq.searchQuery, {
           maxResults: 8,
           timeRange: generalRange,
+          signal,
         }), generalRange);
 
         // "官方优先"补充检索：抓全文，覆盖 SEC/交易所/公司官方披露这类一手资料。
@@ -483,14 +811,17 @@ export async function searchAllSubQuestions(
         let official: SearchResult[] = [];
         if (sq.officialSearchQuery) {
           try {
+            if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
             const officialRange = sq.officialTimeRange ?? sq.timeRange ?? 'year';
             official = filterFreshResultsForTimeRange(await cachedTavilySearch(sq.officialSearchQuery, {
               maxResults: sq.officialMaxResults ?? OFFICIAL_MAX_RESULTS,
               searchDepth: 'advanced',
               timeRange: officialRange,
               includeRawContent: true,
+              signal,
             }), officialRange);
-          } catch {
+          } catch (err) {
+            if (err instanceof DOMException && err.name === 'AbortError') throw err;
             official = [];
           }
         }
@@ -501,54 +832,49 @@ export async function searchAllSubQuestions(
         );
         const supplemented =
           sq.id === 'latest-earnings'
-            ? await supplementLatestEarningsSources(sq, mergedRaw)
+            ? await supplementLatestEarningsSources(topic, sq, mergedRaw, signal)
+            : sq.id === 'financials'
+              ? await supplementAnnualFinancialSources(topic, sq, mergedRaw, signal)
             : mergedRaw;
         const mergedBase =
           sq.id === 'latest-earnings'
             ? filterToLatestFiscalQuarterSafe(prioritizeEarningsReleaseSources(supplemented))
             : supplemented;
 
-        const merged = mergedBase.map((r) => {
-          if (!r.rawContent) return r;
-          const earningsLike =
-            sq.id === 'latest-earnings' ||
-            sq.id === 'hbm-ai-storage' ||
-            isLikelyEarningsRelease(r.title, sq.focusKeywords);
-          const officialWindows = curateOfficialContentWindows(
-            r.rawContent,
-            sq.focusKeywords,
-            r.content,
-            earningsLike ? EARNINGS_CURATE_OPTIONS : undefined,
-            sq.id === 'latest-earnings' || earningsLike,
-          );
-          // 全文体量很大，整理成聚焦文本后就不再需要，清掉避免占内存 / 塞进 SSE
-          const curatedContent = formatCuratedWindowsText(officialWindows);
-          return {
-            title: r.title,
-            url: r.url,
-            content: curatedContent,
-            officialRaw: true,
-            officialWindows,
-            rawContent: r.rawContent,
-            publishedDate: r.publishedDate,
-            score: r.score,
-          };
-        });
+        // official 全文整理推迟到 dedupeAndCurateRawSources，避免同一 URL 重复 curate + 重复分级
+        const merged = mergedBase;
 
         completed++;
         onProgress?.(completed, total, sq.id);
         return { subQuestion: sq, rawSources: merged };
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        console.error(`[planner] 子问题 ${sq.id} 搜索失败:`, err instanceof Error ? err.message : err);
         completed++;
         onProgress?.(completed, total, sq.id);
         return { subQuestion: sq, rawSources: [] as SearchResult[] };
       }
     }),
   );
+  console.log(
+    `[perf] planner.searchFanout: ${Math.round(performance.now() - fanoutStartedAt)}ms subQuestions=${subQuestions.length}`,
+  );
+
+  // 每个子问题先做目标公司归属过滤,避免 NVDA 请求混入 MU/AMD 等其他公司官方资料。
+  let wrongCompanyRemoved = 0;
+  let companyFilteredResults = results.map((r) => {
+    const { kept, removed } = filterSourcesForTargetCompany(topic, r.rawSources);
+    wrongCompanyRemoved += removed.length;
+    return { subQuestion: r.subQuestion, rawSources: kept };
+  });
+
+  if (wrongCompanyRemoved > 0) {
+    console.log(`[planner] 过滤了 ${wrongCompanyRemoved} 条非目标公司资料`);
+  }
 
   // 每个子问题各自做乱码过滤,保留子问题对应关系
   let garbageRemoved = 0;
-  const cleanedResults = results.map((r) => {
+  const cleanedResults = companyFilteredResults.map((r) => {
     const { kept, removed } = filterGarbage(r.rawSources);
     garbageRemoved += removed.length;
     return { subQuestion: r.subQuestion, rawSources: kept };
@@ -558,20 +884,33 @@ export async function searchAllSubQuestions(
     console.log(`[planner] 过滤了 ${garbageRemoved} 条乱码资料`);
   }
 
-  // 平铺并分级
-  const allSources = cleanedResults.flatMap((r) => r.rawSources);
-  const allGraded = await gradeSources(allSources);
+  // 先按 URL 去重并整理 official 全文，再分级，避免同一 URL 重复 LLM 评级
+  const curateStartedAt = performance.now();
+  const uniqueSources = dedupeAndCurateRawSources(cleanedResults);
+  console.log(
+    `[perf] planner.curateSources: ${Math.round(performance.now() - curateStartedAt)}ms uniqueSources=${uniqueSources.length}`,
+  );
+  const gradeStartedAt = performance.now();
+  const gradedByUrl = new Map(
+    (await gradeSources(uniqueSources)).map((source) => [source.url, source]),
+  );
+  console.log(
+    `[perf] planner.gradeSources: ${Math.round(performance.now() - gradeStartedAt)}ms uniqueSources=${uniqueSources.length}`,
+  );
 
-  // 映射回子问题
-  let cursor = 0;
-  const mappedResults = cleanedResults.map((r) => {
-    const count = r.rawSources.length;
-    const graded = allGraded.slice(cursor, cursor + count);
-    cursor += count;
-    return { subQuestion: r.subQuestion, sources: graded };
-  });
+  const mappedResults = cleanedResults.map((r) => ({
+    subQuestion: r.subQuestion,
+    sources: r.rawSources.map((s) => gradedByUrl.get(s.url)!),
+  }));
+  const officialEarningsCheck = assessOfficialLatestEarningsSources(mappedResults);
+  if (officialEarningsCheck && !officialEarningsCheck.ready) {
+    console.log(`[planner] ${officialEarningsCheck.message}`);
+  }
 
-  return { results: mappedResults, garbageRemoved };
+  console.log(
+    `[perf] planner.searchAllTotal: ${Math.round(performance.now() - startedAt)}ms topic=${topic}`,
+  );
+  return { results: mappedResults, garbageRemoved, wrongCompanyRemoved, officialEarningsCheck };
 }
 
 // 过滤策略：D 级不进入 LLM prompt（B 方案），但仍在前端参考资料区展示。
@@ -616,12 +955,19 @@ export function dedupeSourcesByUrl(results: SubQuestionResult[]): SubQuestionRes
     if (s.rawContent && s.officialRaw) {
       const keywords = [...info.keywords];
       const earningsLike = isLikelyEarningsRelease(s.title, keywords);
+      const financialStatementsLike = keywords.some((kw) =>
+        /Consolidated Statements|Results of Operations|For the year ended|gross profit|net income/i.test(kw),
+      );
       const officialWindows = curateOfficialContentWindows(
         s.rawContent,
         keywords,
         s.content,
-        earningsLike ? EARNINGS_CURATE_OPTIONS : undefined,
-        earningsLike,
+        earningsLike
+          ? EARNINGS_CURATE_OPTIONS
+          : financialStatementsLike
+            ? ANNUAL_FINANCIAL_CURATE_OPTIONS
+            : undefined,
+        earningsLike || financialStatementsLike,
       );
       const { rawContent: _raw, ...rest } = s;
       info.source = {
@@ -704,16 +1050,44 @@ type SectionChunkEntry = {
   sourceEntries: SourceChunkEntry[];
 };
 
+function isHighValueAnnualFinancialChunkText(text: string): boolean {
+  return (
+    /annual report|form 10-k|fiscal year|years ended|year ended|Consolidated Statements?|Results of Operations|net sales|total revenue|net income|cash provided by operating activities|operating cash flow/i.test(
+      text,
+    ) &&
+    /(?:net sales|total revenue|revenue)/i.test(text) &&
+    /(?:net income|cash provided by operating activities|operating cash flow)/i.test(text)
+  );
+}
+
 function chunkGradedSource(source: GradedSource, sourceIndex: number): EvidenceChunk[] {
   const earningsLike = isLikelyEarningsRelease(source.title);
   const hasEarningsWindows =
     source.officialWindows?.some((w) => scoreFinancialWindow(w.text) >= 4) ?? false;
+  const hasAnnualFinancialWindows =
+    source.officialWindows?.some((w) => isHighValueAnnualFinancialChunkText(w.text)) ?? false;
 
   if (source.officialRaw && source.officialWindows && source.officialWindows.length > 0) {
     const segments = source.officialWindows
       .map((w) => w.text)
       .filter(Boolean)
       .filter((text) => !isLikelyBalanceSheetWindow(text));
+
+    if (hasAnnualFinancialWindows && !earningsLike && segments.length > 0) {
+      const annualSegments = segments.filter(isHighValueAnnualFinancialChunkText);
+      return splitSegmentsAsSingleChunks(
+        {
+          sourceIndex,
+          tier: source.tier,
+          tierReason: source.tierReason,
+          title: source.title,
+          url: source.url,
+          content: source.content,
+        },
+        annualSegments.length > 0 ? annualSegments : segments,
+        ANNUAL_FINANCIAL_CHUNK_OPTIONS,
+      );
+    }
 
     if ((earningsLike || hasEarningsWindows) && segments.length > 0) {
       return splitSegmentsAsSingleChunks(
@@ -727,6 +1101,22 @@ function chunkGradedSource(source: GradedSource, sourceIndex: number): EvidenceC
         },
         segments,
         EARNINGS_SECTION_CHUNK_OPTIONS,
+      );
+    }
+
+    if (hasAnnualFinancialWindows && segments.length > 0) {
+      const annualSegments = segments.filter(isHighValueAnnualFinancialChunkText);
+      return splitSegmentsAsSingleChunks(
+        {
+          sourceIndex,
+          tier: source.tier,
+          tierReason: source.tierReason,
+          title: source.title,
+          url: source.url,
+          content: source.content,
+        },
+        annualSegments.length > 0 ? annualSegments : segments,
+        ANNUAL_FINANCIAL_CHUNK_OPTIONS,
       );
     }
 
@@ -790,6 +1180,15 @@ function capEvidenceChunksBySectionBudget(
     for (const se of latestEarningsSec.sourceEntries) {
       for (const chunk of se.chunks) {
         if (isHighValueEarningsChunk(chunk)) keepIds.add(chunk.evidenceId);
+      }
+    }
+  }
+
+  const financialsSec = sectionEntries.find((sec) => sec.subQuestion.id === 'financials');
+  if (financialsSec) {
+    for (const se of financialsSec.sourceEntries) {
+      for (const chunk of se.chunks) {
+        if (isHighValueAnnualFinancialChunkText(chunk.text)) keepIds.add(chunk.evidenceId);
       }
     }
   }
