@@ -1024,13 +1024,26 @@ export function buildDisplaySources(
 
 // 单个 evidence chunk 在 prompt 里的展示块：[3-01·B] + 标题/日期/URL/证据文本
 // 首行使用与报告 citation 相同的 [N-CC·T] 格式，避免模型复制成 [N-CC·A级] 导致前端无法解析。
-function formatEvidenceBlock(chunk: EvidenceChunk, dateInfo: DateInfo): string {
+// 数字已被 ledger 收录的密集财报块，在报告 prompt 里只保留开头叙述 + 指针：
+// 报告模型用 {{fact:ID}} 占位符引用数字，不再需要原始报表行，省大量 token。
+// 只截断已进 ledger 的块（数字有占位符可引），未收录的块保持完整以免丢数字。
+const LEDGERED_CHUNK_HEAD = 500;
+
+function formatEvidenceBlock(
+  chunk: EvidenceChunk,
+  dateInfo: DateInfo,
+  compressibleChunkIds?: Set<string>,
+): string {
   const date = dateInfo.source !== 'unknown' ? dateInfo.date : undefined;
   const dateLine = date ? `日期: ${date}\n` : '';
+  const body =
+    compressibleChunkIds?.has(chunk.evidenceId) && chunk.text.length > LEDGERED_CHUNK_HEAD
+      ? `${chunk.text.slice(0, LEDGERED_CHUNK_HEAD)}…（本段财务报表数字已收录进 Financial Fact Ledger，正文请用 {{fact:ID}} 占位符引用，勿手抄）`
+      : chunk.text;
   return `[${chunk.evidenceId}·${chunk.tier}] ${chunk.tierReason}
 标题: ${chunk.title}
 URL: ${chunk.url}
-${dateLine}证据: ${chunk.text}`;
+${dateLine}证据: ${body}`;
 }
 
 type SourceChunkEntry = {
@@ -1235,7 +1248,10 @@ function capEvidenceChunksBySectionBudget(
 // 格式化资料给 LLM。资料先切成 evidence chunk 再入 prompt，让 LLM 引用到「第几份资料的第几段」
 // 而不是只能引用到「第几份资料」。每条 source 默认最多 2 个 chunk 控制单条体量，
 // 再叠加一个按子问题保底的全局总量上限，防止资料条数变多时 prompt 线性膨胀。
-export function formatEvidenceForPrompt(results: SubQuestionResult[]): {
+export function formatEvidenceForPrompt(
+  results: SubQuestionResult[],
+  compressibleChunkIds?: Set<string>,
+): {
   text: string;
   flatSources: FlatSource[];
   evidenceChunks: EvidenceChunk[];
@@ -1308,7 +1324,7 @@ export function formatEvidenceForPrompt(results: SubQuestionResult[]): {
         const keptChunks = se.chunks.filter((c) => keptIds.has(c.evidenceId));
         if (keptChunks.length === 0) return null;
 
-        return keptChunks.map((c) => formatEvidenceBlock(c, se.dateInfo)).join('\n\n');
+        return keptChunks.map((c) => formatEvidenceBlock(c, se.dateInfo, compressibleChunkIds)).join('\n\n');
       })
       .filter(Boolean)
       .join('\n\n');

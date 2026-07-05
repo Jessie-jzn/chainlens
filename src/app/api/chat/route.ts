@@ -26,6 +26,7 @@ import {
 } from '@/lib/financial-ledger';
 import { buildFinancialFactLedgerWithLLM } from '@/lib/financial-extractor';
 import { createFactPlaceholderRenderer } from '@/lib/fact-renderer';
+import { isNumberDenseChunk } from '@/lib/evidence';
 import { appendDecisionFrameworkSection } from '@/lib/decision-framework';
 import type { ResearchCheckpoint, ResumePhase } from '@/lib/research-checkpoint';
 import type { GradedSource, Tier } from '@/lib/grader';
@@ -163,11 +164,22 @@ async function runSearchPhase(
   send({ type: 'status', message: '构建财务事实 ledger（LLM 结构化抽取 + 字面回验）...' });
   const ledger = await buildFinancialFactLedgerWithLLM(formatted.evidenceChunks, sourceDates);
   const ledgerText = formatFinancialFactLedgerForPrompt(ledger);
-  const sourcesText = ledgerText ? `${ledgerText}\n\n${formatted.text}` : formatted.text;
+
+  // 数字已进 ledger 的密集财报块，在报告 prompt 里压缩成「开头叙述 + 指针」：
+  // 数字通过占位符引用，无需再发原始报表行，省报告生成的 token。
+  const ledgeredIds = new Set(ledger.facts.map((f) => f.evidenceId));
+  const compressibleChunkIds = new Set(
+    formatted.evidenceChunks
+      .filter((c) => ledgeredIds.has(c.evidenceId) && isNumberDenseChunk(c))
+      .map((c) => c.evidenceId),
+  );
+  const evidenceText =
+    compressibleChunkIds.size > 0 ? formatEvidenceForPrompt(deduped, compressibleChunkIds).text : formatted.text;
+  const sourcesText = ledgerText ? `${ledgerText}\n\n${evidenceText}` : evidenceText;
   logPerf(
     'chat.formatEvidence',
     formatStartedAt,
-    `sources=${formatted.flatSources.length} chunks=${formatted.evidenceChunks.length}`,
+    `sources=${formatted.flatSources.length} chunks=${formatted.evidenceChunks.length} compressed=${compressibleChunkIds.size}`,
   );
   logPerf('chat.searchPhaseTotal', phaseStartedAt);
   return {

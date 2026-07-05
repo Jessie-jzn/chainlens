@@ -242,6 +242,16 @@ export function splitEvidenceChunksFromSegments(
   return chunks;
 }
 
+// 数字密集块 = 财报语句/报表行，是 ledger 抽取的目标；纯叙述块（管理层评论、行业分析）
+// 数字很少，送 LLM 抽取几乎零产出。用它做抽取预筛和报告 prompt 压缩判定。
+export function isNumberDenseChunk(chunk: EvidenceChunk): boolean {
+  const numbers = chunk.text.match(/\d[\d,]*\.?\d*/g) ?? [];
+  if (numbers.length < 6) return false;
+  return /\$[\d,.]+\s*(?:billion|million)|net sales|gross margin|per (?:diluted )?share|business outlook|percent of revenue|net income|cash (?:flow|provided)|capital expenditures/i.test(
+    chunk.text,
+  );
+}
+
 // 全局裁剪：当所有 source 切出的 chunk 总数超过上限时，按来源等级优先保留
 // （A 级优先，B 级其次，C 级最后），同级内保持原始顺序（先到先得），
 // 而不是简单粗暴地砍掉数组尾部——避免砍掉的恰好是排在后面但等级更高的证据。

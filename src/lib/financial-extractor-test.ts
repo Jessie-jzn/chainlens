@@ -6,7 +6,14 @@ import { buildFinancialFactLedger } from './financial-ledger';
 import type { CompleteFn } from './financial-extractor';
 import type { EvidenceChunk } from './evidence';
 
+// 真实官方证据块都是数字密集的（触发 isNumberDenseChunk 才会送 LLM）。
+// 合成短块补一段中性财务填充，让抽取路径正常触发；填充值不与任何断言冲突，
+// 且注入的 fakeComplete 忽略输入，填充不会产出事实。
+const DENSE_FILLER =
+  ' Selected balance sheet items: total assets $67,890 million, inventories $8,765 million, long-term debt $9,012 million, total equity $45,678 million as of the period end.';
+
 function makeChunk(text: string, title = 'Example Company Reports Third Quarter Fiscal 2026 Results'): EvidenceChunk {
+  const full = `${text}${DENSE_FILLER}`;
   return {
     sourceIndex: 1,
     chunkIndex: 1,
@@ -15,9 +22,9 @@ function makeChunk(text: string, title = 'Example Company Reports Third Quarter 
     tierReason: 'Company IR',
     title,
     url: 'https://investors.example.com/results',
-    text,
+    text: full,
     startOffset: 0,
-    endOffset: text.length,
+    endOffset: full.length,
   };
 }
 
@@ -392,6 +399,34 @@ async function testRejectsCrossBatchEvidenceId() {
   console.log('[PASS] 串号 evidence_id 被拒绝');
 }
 
+async function testSparseChunkSkipsLLMFallsBackToRegex() {
+  // 纯叙述块（数字稀疏）不应送 LLM，改走免费正则回退，节省 token
+  const sparse: EvidenceChunk = {
+    sourceIndex: 5,
+    chunkIndex: 1,
+    evidenceId: '5-01',
+    tier: 'A',
+    tierReason: 'Company IR',
+    title: 'Management commentary on AI demand',
+    url: 'https://investors.example.com/mdna',
+    text: 'AI is driving unprecedented demand for memory and storage, and the company expects this secular trend to continue as data center customers expand capacity. Management remains confident in the long-term outlook.',
+    startOffset: 0,
+    endOffset: 0,
+  };
+
+  let llmCalled = false;
+  const complete: CompleteFn = async () => {
+    llmCalled = true;
+    return JSON.stringify({ facts: [] });
+  };
+
+  const result = await extractFactsWithLLM([sparse], new Map(), complete);
+  assert.equal(llmCalled, false, '稀疏叙述块不应触发 LLM 调用');
+  assert.equal(result.processedChunkIds.has('5-01'), false, '未送 LLM 的块不算已处理，交给正则回退');
+
+  console.log('[PASS] 稀疏叙述块跳过 LLM，省 token');
+}
+
 async function main() {
   await testExtractsAndConvertsVerifiedFacts();
   await testRejectsHallucinatedQuoteAndValue();
@@ -405,6 +440,7 @@ async function main() {
   await testFullPipelineAssemblesLLMFacts();
   await testRetryFillsMissingCoreMetrics();
   await testRejectsCrossBatchEvidenceId();
+  await testSparseChunkSkipsLLMFallsBackToRegex();
   console.log('\n全部通过 ✅');
 }
 

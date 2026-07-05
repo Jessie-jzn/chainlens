@@ -17,6 +17,7 @@ import {
   normalizeText,
 } from './financial-ledger';
 import type { FinancialFact, FinancialFactLedger, FinancialMetric } from './financial-ledger';
+import { isNumberDenseChunk } from './evidence';
 import type { EvidenceChunk } from './evidence';
 import type { DateInfo } from './date-infer';
 
@@ -75,8 +76,10 @@ const VALID_BASIS = new Set([
   'Non-GAAP Guidance',
 ]);
 
-const BATCH_CHAR_LIMIT = 4500;
-const MAX_CANDIDATES_PER_BATCH = 60;
+// 批次调大以摊薄每批的固定开销（分批越多，system prompt 规则重复越多）。
+// 大批次输出稳定性由「最新财季核心指标定向补抽」兜底。
+const BATCH_CHAR_LIMIT = 8500;
+const MAX_CANDIDATES_PER_BATCH = 80;
 
 type RawCandidate = {
   evidence_id?: unknown;
@@ -107,17 +110,12 @@ function batchChunks(chunks: EvidenceChunk[]): EvidenceChunk[][] {
   return batches;
 }
 
-const SYSTEM_PROMPT =
-  '你是严格的财务数据抽取器。只输出合法 JSON 对象。禁止推算、禁止单位换算、禁止改写数字：value_text 和 quote 必须逐字来自原文，抽不到就返回空数组。';
+// 抽取规则放进 system prompt：规则块在所有批次间字节一致，命中 provider 的上下文缓存，
+// 且每批的 user 消息只剩证据块，大幅减少重复。
+const SYSTEM_PROMPT = `你是严格的财务数据抽取器。从用户给的官方证据块中抽取目标公司的财务事实。只输出合法 JSON 对象。
 
-function buildUserPrompt(batch: EvidenceChunk[], normalizedById: Map<string, string>, focusNote?: string): string {
-  const blocks = batch
-    .map((chunk) => `[${chunk.evidenceId}] (标题: ${chunk.title})\n${normalizedById.get(chunk.evidenceId)}`)
-    .join('\n\n');
-
-  return `从以下官方证据块中抽取目标公司的财务事实。${focusNote ? `\n\n${focusNote}\n` : ''}规则：
-
-- 只抽取原文明确写出的数字；不要计算、不要换算单位、不要合并多个数字
+硬规则：
+- 只抽取原文明确写出的数字；禁止推算、禁止换算单位、禁止合并多个数字；抽不到就返回 {"facts":[]}
 - quote：包含该数字的原文片段，必须逐字复制、不得改动；尽量短（含数字的最小完整片段，一般不超过 160 字符）
 - value_text：数字在原文中的写法（如 "41.456"、"84.6"、"1,885"），不含 $、% 和单位词
 - metric 只能取：revenue | gaap_net_income | gaap_eps | non_gaap_net_income | non_gaap_eps | gross_margin | operating_cash_flow | free_cash_flow | capital_expenditures | guidance_revenue | guidance_eps | guidance_margin | segment_revenue | segment_gross_margin | segment_operating_margin
@@ -132,12 +130,14 @@ function buildUserPrompt(batch: EvidenceChunk[], normalizedById: Map<string, str
 - 市值、股价、目标价、市盈率不要抽取
 
 输出格式：
-{"facts":[{"evidence_id":"1-01","metric":"revenue","period":"FQ3-26","basis":"Consolidated","value_text":"41.456","scale":"billion","quote":"Revenue of $41.456 billion for the third quarter of fiscal 2026."}]}
-没有可抽取的输出 {"facts":[]}
+{"facts":[{"evidence_id":"1-01","metric":"revenue","period":"FQ3-26","basis":"Consolidated","value_text":"41.456","scale":"billion","quote":"Revenue of $41.456 billion for the third quarter of fiscal 2026."}]}`;
 
-证据块：
+function buildUserPrompt(batch: EvidenceChunk[], normalizedById: Map<string, string>, focusNote?: string): string {
+  const blocks = batch
+    .map((chunk) => `[${chunk.evidenceId}] (标题: ${chunk.title})\n${normalizedById.get(chunk.evidenceId)}`)
+    .join('\n\n');
 
-${blocks}`;
+  return `${focusNote ? `${focusNote}\n\n` : ''}证据块：\n\n${blocks}`;
 }
 
 function parseCandidates(raw: string): RawCandidate[] {
@@ -354,7 +354,7 @@ async function retryMissingCoreMetrics(
   const focusNote = `注意：本次为补抽，第一遍漏掉了最新财季（${latest}）的这些指标，请重点查找：${missing
     .map((m) => m.label)
     .join('、')}。其它指标不必重复输出。`;
-  const retry = await extractFactsWithLLM(retryChunks, sourceDates, complete, { focusNote });
+  const retry = await extractFactsWithLLM(retryChunks, sourceDates, complete, { focusNote, allowSparse: true });
   return retry.facts.filter((f) => f.period === latest);
 }
 
@@ -362,9 +362,13 @@ export async function extractFactsWithLLM(
   chunks: EvidenceChunk[],
   sourceDates: Map<number, DateInfo> = new Map(),
   complete: CompleteFn = defaultComplete,
-  options: { focusNote?: string } = {},
+  options: { focusNote?: string; allowSparse?: boolean } = {},
 ): Promise<LLMExtractionResult> {
-  const eligible = chunks.filter(isLedgerEligibleChunk);
+  // 只把数字密集块送 LLM；稀疏叙述块几乎零产出，交给免费正则回退（省 token）。
+  // 补抽（allowSparse）时放开，因为补抽是靠关键词定向选的，块数已经很少。
+  const eligible = chunks.filter(
+    (c) => isLedgerEligibleChunk(c) && (options.allowSparse || isNumberDenseChunk(c)),
+  );
   const result: LLMExtractionResult = {
     facts: [],
     processedChunkIds: new Set<string>(),
