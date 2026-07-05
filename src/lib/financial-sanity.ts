@@ -1077,6 +1077,34 @@ function checkUnledgeredCoreFinancials(sentences: string[], ledger?: FinancialFa
   return issues;
 }
 
+// 占位符渲染的两类残留：{{fact:...}} 原样留在报告里（渲染层没跑到，或断点续跑 ID 对不上），
+// 或渲染层输出的「未收录事实」标记（模型写了 ledger 里不存在的 ID）。
+function checkUnrenderedFactPlaceholders(report: string): VerificationIssue[] {
+  const issues: VerificationIssue[] = [];
+
+  for (const match of [...report.matchAll(/\{\{fact:([^}\n]{1,80})\}\}/g)].slice(0, 3)) {
+    issues.push({
+      claim: report.slice(Math.max(0, (match.index ?? 0) - 60), (match.index ?? 0) + match[0].length + 40).trim().slice(0, 200),
+      severity: 'high',
+      reason: `占位符 {{fact:${match[1]}}} 未被渲染层替换；该处财务数字缺失，需检查渲染链路或事实 ID`,
+      evidence: '规则 unrendered-fact-placeholder',
+      citedSources: [],
+    });
+  }
+
+  for (const match of [...report.matchAll(/⚠️\[未收录事实:([^\]\n]{1,80})\]/g)].slice(0, 3)) {
+    issues.push({
+      claim: report.slice(Math.max(0, (match.index ?? 0) - 60), (match.index ?? 0) + match[0].length + 40).trim().slice(0, 200),
+      severity: 'high',
+      reason: `模型引用了 ledger 中不存在的事实 ID「${match[1]}」；该处数字未输出，需人工核对模型意图或补充 ledger 覆盖`,
+      evidence: '规则 unknown-fact-id',
+      citedSources: [],
+    });
+  }
+
+  return issues;
+}
+
 function checkValuationCrossSentenceConsistency(report: string): VerificationIssue[] {
   const sec8 = report.match(/(?:^|\n)##?\s*八[、.]估值[\s\S]*?(?=\n##?\s*九[、.]|\n##?\s*十[、.]|$)/);
   if (!sec8) return [];
@@ -1165,6 +1193,7 @@ export function checkFinancialSanity(report: string, ledger?: FinancialFactLedge
   issues.push(...checkLedgerBackedReport(report, sentences, ledger));
   issues.push(...checkConflictedValueUsage(sentences, ledger));
   issues.push(...checkUnledgeredCoreFinancials(sentences, ledger));
+  issues.push(...checkUnrenderedFactPlaceholders(report));
   issues.push(...checkValuationCrossSentenceConsistency(report));
 
   const deduped = dedupeByClaim(issues).slice(0, 10);

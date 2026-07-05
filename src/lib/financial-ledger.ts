@@ -1244,6 +1244,50 @@ Valuation rule: normalize stock price, market cap, 52-week high/low, and valuati
   return parts.join('\n\n');
 }
 
+// ============ 占位符渲染支持 ============
+// 每条 fact 有确定性 ID（metric@period[@basis][@segment]），模型在报告里写 {{fact:ID}}，
+// 渲染层替换为数值+citation。ID 由 fact 身份决定，与抽取方式无关。
+
+function factReferenceIdBase(fact: FinancialFact): string {
+  const parts = [fact.metric, fact.period];
+  if (fact.basis) parts.push(fact.basis.toLowerCase().replace(/\s+/g, '-'));
+  if (fact.segment) {
+    parts.push(
+      fact.segment
+        .toLowerCase()
+        .replace(/[^a-z0-9一-鿿]+/gi, '-')
+        .replace(/^-+|-+$/g, ''),
+    );
+  }
+  return parts.join('@');
+}
+
+export type FactIndex = {
+  byId: Map<string, FinancialFact>;
+  idOf: Map<FinancialFact, string>;
+};
+
+export function buildFactIndex(ledger: FinancialFactLedger): FactIndex {
+  const byId = new Map<string, FinancialFact>();
+  const idOf = new Map<FinancialFact, string>();
+  for (const fact of ledger.facts) {
+    const base = factReferenceIdBase(fact);
+    let id = base;
+    let n = 2;
+    while (byId.has(id)) id = `${base}~${n++}`;
+    byId.set(id, fact);
+    idOf.set(fact, id);
+  }
+  return { byId, idOf };
+}
+
+// 占位符替换后的展示值：USD 的 value 已含 $ 前缀，% 和每股值补单位
+export function renderFactValue(fact: FinancialFact): string {
+  if (fact.unit === '%') return `${fact.value}%`;
+  if (fact.unit === 'USD/share') return `$${fact.value}`;
+  return fact.value;
+}
+
 function formatConflictSection(conflicts: LedgerConflict[]): string {
   if (conflicts.length === 0) return '';
 
@@ -1270,12 +1314,13 @@ Conflict rule: equal-precedence official sources disagree on these fields. The r
 export function formatFinancialFactLedgerForPrompt(ledger: FinancialFactLedger): string {
   if (ledger.facts.length === 0 && ledger.marketFacts.length === 0 && ledger.conflicts.length === 0) return '';
 
+  const { idOf } = buildFactIndex(ledger);
   const rows = ledger.facts
     .slice(0, 80)
     .map((fact) => {
       const basis = fact.basis ? ` (${fact.basis})` : '';
       const segment = fact.segment ? ` / ${fact.segment}` : '';
-      return `| ${fact.category} | ${fact.period} | ${fact.label}${basis}${segment} | ${fact.value} ${fact.unit} | ${fact.periodEndDate ?? ''} | ${fact.sourceDate ?? ''} | [${fact.evidenceId}·${fact.tier}] |`;
+      return `| ${fact.category} | ${fact.period} | ${fact.label}${basis}${segment} | ${fact.value} ${fact.unit} | \`{{fact:${idOf.get(fact)}}}\` | ${fact.periodEndDate ?? ''} | ${fact.sourceDate ?? ''} | [${fact.evidenceId}·${fact.tier}] |`;
     })
     .join('\n');
   const warnings = ledger.warnings.length > 0
@@ -1287,9 +1332,16 @@ export function formatFinancialFactLedgerForPrompt(ledger: FinancialFactLedger):
 
 Use this ledger as the controlling table for financial numbers. If the narrative evidence and ledger conflict, use the ledger value or explicitly say the official evidence is insufficient. Do not invent missing annual or quarterly values. Market/valuation rows are date-control facts, not official financial statement facts.
 
-| Category | Period | Metric | Value | Period ended | Source date | Evidence |
-|---|---|---|---:|---|---|---|
-${rows || '| not covered | not covered | not covered | not covered | | | |'}
+Placeholder rule (must follow):
+- 正文和表格里写 ledger 覆盖的财务数字时，必须原样输出下表 Fact ID 列的占位符（如 \`{{fact:revenue@FQ3-26@consolidated}}\`），渲染层会自动替换为官方数值并自动附带 citation。
+- 占位符后面不要再手写数字、单位或 citation。
+- Value 列仅供你理解量级与趋势（如判断同比方向），禁止把 Value 手抄进正文。
+- ledger 未覆盖的字段照旧写「未列示」；冲突表里的字段照旧写「官方数据冲突」，都不要用占位符。
+- 非财务数字（日期、百分比排名等）和 C 级来源的估值数据不用占位符，按原有 citation 规则手写。
+
+| Category | Period | Metric | Value | Fact ID | Period ended | Source date | Evidence |
+|---|---|---|---:|---|---|---|---|
+${rows || '| not covered | not covered | not covered | not covered | | | | |'}
 ${formatConflictSection(ledger.conflicts)}
 
 ${validation}${warnings}`;

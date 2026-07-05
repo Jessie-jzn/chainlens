@@ -428,6 +428,26 @@ function testSkipsPriorPeriodComparisons() {
   console.log('[PASS] 上期对比句不参与白名单审计');
 }
 
+function testFlagsUnrenderedPlaceholder() {
+  const report = '最新财季营收 {{fact:revenue@FQ3-26@consolidated}}，表现强劲。';
+  const result = checkFinancialSanity(report);
+  assert.ok(
+    result.issues.some((i) => i.evidence === '规则 unrendered-fact-placeholder'),
+    '未被渲染的占位符应标 high',
+  );
+  console.log('[PASS] 未渲染占位符被标记');
+}
+
+function testFlagsUnknownFactIdMarker() {
+  const report = '净利润 ⚠️[未收录事实:gaap_net_income@FQ9-99] 创历史新高。';
+  const result = checkFinancialSanity(report);
+  assert.ok(
+    result.issues.some((i) => i.evidence === '规则 unknown-fact-id'),
+    '未收录事实标记应标 high',
+  );
+  console.log('[PASS] 未收录事实 ID 标记被标记');
+}
+
 function main() {
   testFlagsAbsurdQuarterlyRevenue();
   testPassesReasonableQuarterlyRevenue();
@@ -462,6 +482,8 @@ function main() {
   testFlagsUnledgeredRevenue();
   testPassesLedgerWhitelistedRevenue();
   testSkipsPriorPeriodComparisons();
+  testFlagsUnrenderedPlaceholder();
+  testFlagsUnknownFactIdMarker();
   console.log('\n全部通过 ✅');
 }
 

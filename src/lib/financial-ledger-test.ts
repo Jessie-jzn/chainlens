@@ -358,6 +358,19 @@ function testImplausibleValuesDropped() {
   console.log('[PASS] 物理上不可能的值被合理性闸门拦截');
 }
 
+function testPromptIncludesFactIds() {
+  const ledger = buildFinancialFactLedger([
+    makeChunk('Revenue of $41.456 billion for the third quarter of fiscal 2026.'),
+  ]);
+  const formatted = formatFinancialFactLedgerForPrompt(ledger);
+
+  assert.ok(formatted.includes('| Fact ID |'), 'ledger 表应有 Fact ID 列');
+  assert.ok(formatted.includes('{{fact:revenue@FQ3-26@consolidated}}'), '行内应有可复制的占位符');
+  assert.ok(formatted.includes('Placeholder rule'), '应包含占位符使用规则');
+
+  console.log('[PASS] prompt 表包含 Fact ID 列与占位符规则');
+}
+
 function testStaleGuidanceExcludedFromCurrentGuidance() {
   const ledger: FinancialFactLedger = {
     facts: [
@@ -419,6 +432,7 @@ function main() {
   testSegmentGarbageNamesFiltered();
   testImplausibleValuesDropped();
   testStaleGuidanceExcludedFromCurrentGuidance();
+  testPromptIncludesFactIds();
   console.log('\n全部通过 ✅');
 }
 

@@ -25,6 +25,7 @@ import {
   type FinancialFactLedger,
 } from '@/lib/financial-ledger';
 import { buildFinancialFactLedgerWithLLM } from '@/lib/financial-extractor';
+import { createFactPlaceholderRenderer } from '@/lib/fact-renderer';
 import { appendDecisionFrameworkSection } from '@/lib/decision-framework';
 import type { ResearchCheckpoint, ResumePhase } from '@/lib/research-checkpoint';
 import type { GradedSource, Tier } from '@/lib/grader';
@@ -51,6 +52,8 @@ type SSEEvent =
       sources: Array<GradedSource & { globalIndex: number; subQuestionId: string }>;
       evidenceChunks: EvidenceChunk[];
       sourcesText: string;
+      // 占位符渲染需要与 prompt 中 Fact ID 一致的 ledger，断点续跑时原样带回
+      financialLedger: FinancialFactLedger;
     }
   | { type: 'delta'; text: string }
   | { type: 'report-done' }
@@ -116,9 +119,9 @@ function loadCheckpointSources(checkpoint: ResearchCheckpoint): {
     throw new Error('断点资料不完整，请重新开始研究');
   }
   const sourceDates = new Map(promptSources.map((s) => [s.globalIndex, s.dateInfo]));
-  // 断点恢复用同步正则版：ledger 文本已固化在 checkpoint.sourcesText 里，
-  // 这里重建的 ledger 只用于 sanity 核查，不值得为它再花一轮 LLM 抽取。
-  const financialLedger = buildFinancialFactLedger(evidenceChunks, sourceDates);
+  // 优先用断点里带回的原始 ledger（占位符 Fact ID 必须与 prompt 表一致）；
+  // 旧断点没有 ledger 时用同步正则版兜底（仅影响 sanity 与占位符解析成功率）。
+  const financialLedger = checkpoint.financialLedger ?? buildFinancialFactLedger(evidenceChunks, sourceDates);
   return { sourcesText, promptSources, evidenceChunks, financialLedger };
 }
 
@@ -185,6 +188,7 @@ async function runGeneratePhase(
   signal: AbortSignal,
   send: (event: SSEEvent) => void,
   partialReport = '',
+  financialLedger?: FinancialFactLedger,
 ): Promise<string> {
   const startedAt = performance.now();
   send({
@@ -209,10 +213,28 @@ async function runGeneratePhase(
         { role: 'user', content: `请对【${topic}】生成${skill.name}报告。` },
       ];
 
+  // 占位符渲染：{{fact:ID}} 在流上替换为 ledger 数值+citation，客户端和 fullReport 都只见渲染后文本
+  const renderer = financialLedger
+    ? createFactPlaceholderRenderer(financialLedger)
+    : undefined;
+
   let fullReport = partialReport;
   for await (const chunk of streamLLM(messages, provider, signal)) {
-    fullReport += chunk;
-    send({ type: 'delta', text: chunk });
+    const rendered = renderer ? renderer.transform(chunk) : chunk;
+    if (rendered) {
+      fullReport += rendered;
+      send({ type: 'delta', text: rendered });
+    }
+  }
+  if (renderer) {
+    const tail = renderer.flush();
+    if (tail) {
+      fullReport += tail;
+      send({ type: 'delta', text: tail });
+    }
+    if (renderer.unresolvedIds().length > 0) {
+      console.warn(`[fact-renderer] unresolved fact ids: ${renderer.unresolvedIds().join(', ')}`);
+    }
   }
   send({ type: 'report-done' });
   logPerf('chat.generatePhase', startedAt, `chars=${fullReport.length}`);
@@ -335,6 +357,7 @@ export async function POST(req: Request) {
             sources: searched.displaySources,
             evidenceChunks,
             sourcesText,
+            financialLedger: searched.financialLedger,
           });
           if (promptSources.length === 0) {
             send({ type: 'error', message: '过滤后没有可用资料（A/B/C 级），无法生成报告' });
@@ -366,6 +389,7 @@ export async function POST(req: Request) {
             signal,
             send,
             partial,
+            financialLedger,
           );
           const ruleSanity = checkFinancialSanity(fullReport, financialLedger);
           if (ruleSanity.issuesFound > 0) {

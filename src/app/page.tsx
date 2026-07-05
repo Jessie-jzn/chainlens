@@ -127,6 +127,7 @@ export default function Home() {
   const checkpointRef = useRef<ResearchCheckpoint | null>(null);
   const phaseRef = useRef<ResumePhase>('search');
   const sourcesTextRef = useRef('');
+  const financialLedgerRef = useRef<ResearchCheckpoint['financialLedger']>(undefined);
   const internalSkillIdRef = useRef('');
   const reportDoneRef = useRef(false);
 
@@ -155,6 +156,7 @@ export default function Home() {
       sources: sources.length > 0 ? sources : undefined,
       evidenceChunks: evidenceChunks.length > 0 ? evidenceChunks : undefined,
       partialReport: answer || undefined,
+      financialLedger: financialLedgerRef.current,
     };
 
     researchAbortRef.current?.abort();
@@ -174,6 +176,7 @@ export default function Home() {
       setAnswer('');
       setVerification(null);
       sourcesTextRef.current = '';
+      financialLedgerRef.current = undefined;
       reportDoneRef.current = false;
     }
 
@@ -222,6 +225,7 @@ export default function Home() {
               setSources(event.sources);
               setEvidenceChunks(event.evidenceChunks ?? []);
               sourcesTextRef.current = event.sourcesText ?? '';
+              financialLedgerRef.current = event.financialLedger;
               phaseRef.current = 'generate';
             } else if (event.type === 'delta') {
               setAnswer((p) => p + event.text);
@@ -308,6 +312,7 @@ export default function Home() {
     setPaused(false);
     checkpointRef.current = null;
     sourcesTextRef.current = '';
+    financialLedgerRef.current = undefined;
     reportDoneRef.current = false;
     phaseRef.current = 'search';
     setLoading(true);

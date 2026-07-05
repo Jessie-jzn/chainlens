@@ -1,6 +1,7 @@
 import type { EvidenceChunk } from './evidence';
 import type { SubQuestion } from './skills/types';
 import type { Tier } from './grader';
+import type { FinancialFactLedger } from './financial-ledger';
 
 export type ResumePhase = 'search' | 'generate' | 'verify' | 'framework';
 
@@ -29,4 +30,6 @@ export type ResearchCheckpoint = {
   sources?: CheckpointSource[];
   evidenceChunks?: EvidenceChunk[];
   partialReport?: string;
+  // 搜索阶段构建的 ledger 原样带回：占位符 Fact ID 必须与 prompt 表一致
+  financialLedger?: FinancialFactLedger;
 };
