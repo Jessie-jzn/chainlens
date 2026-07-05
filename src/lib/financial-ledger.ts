@@ -301,7 +301,7 @@ const MARKET_PATTERNS: MarketPattern[] = [
   },
 ];
 
-function normalizeText(text: string): string {
+export function normalizeText(text: string): string {
   return text
     .replace(/\r\n/g, '\n')
     .replace(/\$(\d+)\.\s+(\d+)/g, '$$$1.$2')
@@ -313,7 +313,7 @@ function normalizeText(text: string): string {
 const MONTH_DATE =
   '(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\\s+\\d{1,2},\\s+20\\d{2}';
 
-function inferPeriodEndDate(text: string): string | undefined {
+export function inferPeriodEndDate(text: string): string | undefined {
   const patterns = [
     new RegExp(`(?:quarter|period|three months|fiscal quarter)[^.\\n]{0,80}?ended(?:\\s+on)?\\s+(${MONTH_DATE})`, 'i'),
     new RegExp(`(?:for the quarter ended|quarter ended)\\s+(${MONTH_DATE})`, 'i'),
@@ -362,7 +362,7 @@ function inferPeriod(chunk: EvidenceChunk): string {
 
 // 数字所在位置的局部窗口优先于 chunk 级推断：10-Q 里同一 chunk 常混多个季度的数字，
 // 按 chunk 统一定期间会把 FQ1/FQ2/FQ3 全标成 FY，制造假冲突。
-function inferPeriodAt(chunk: EvidenceChunk, text: string, index: number): string {
+export function inferPeriodAt(chunk: EvidenceChunk, text: string, index: number): string {
   const window = text.slice(Math.max(0, index - 120), index + 260);
   return inferPeriodFromText(window) ?? inferPeriod(chunk);
 }
@@ -378,7 +378,7 @@ function trimNumber(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
 }
 
-function formatMoneyAuto(value: string, scale?: string, context = ''): string {
+export function formatMoneyAuto(value: string, scale?: string, context = ''): string {
   const negative = /^\(.+\)$/.test(value.trim());
   const n = Number.parseFloat(value.replace(/[(),]/g, ''));
   if (!Number.isFinite(n)) return value;
@@ -587,7 +587,7 @@ const ANNUAL_ROW_RULES: AnnualRowRule[] = [
   },
 ];
 
-function hasAnnualContext(text: string): boolean {
+export function hasAnnualContext(text: string): boolean {
   return /annual report|form 10-k|fiscal year|years ended|year ended|Consolidated Statements?|Results of Operations/i.test(
     text,
   );
@@ -971,62 +971,69 @@ function resolveFactConflicts(facts: FinancialFact[]): {
   return { resolved: facts.filter((f) => keep.has(f)), conflicts, warnings };
 }
 
-export function buildFinancialFactLedger(
+const LEDGER_KEYWORDS =
+  /revenue|net sales|net income|EPS|gross margin|cash flow|capital expenditures|Business Outlook|guidance|segment|business unit/i;
+
+// 只有 A 级官方资料且含财务关键词的 chunk 才参与事实抽取（LLM 抽取与正则抽取同一门槛）。
+export function isLedgerEligibleChunk(chunk: EvidenceChunk): boolean {
+  return chunk.tier === 'A' && LEDGER_KEYWORDS.test(normalizeText(chunk.text));
+}
+
+// 单 chunk 的正则抽取：年度表行 + 句式模式 + 分部。LLM 抽取失败时按 chunk 回退到这里。
+export function extractRegexFactsForChunk(chunk: EvidenceChunk, sourceDate?: DateInfo): FinancialFact[] {
+  if (!isLedgerEligibleChunk(chunk)) return [];
+  const text = normalizeText(chunk.text);
+  const facts: FinancialFact[] = [...extractAnnualFacts(chunk, sourceDate)];
+
+  for (const pattern of FACT_PATTERNS) {
+    if (pattern.metric === 'gross_margin' && isSegmentOnlyGrossMarginContext(text)) continue;
+    const match = pattern.pattern.exec(text);
+    if (!match) continue;
+    facts.push(makeFact(chunk, pattern, match, text, sourceDate));
+  }
+
+  facts.push(...extractSegmentFacts(chunk, sourceDate), ...extractSegmentMarginFacts(chunk, sourceDate));
+  return facts;
+}
+
+export function collectMarketFacts(
   chunks: EvidenceChunk[],
   sourceDates: Map<number, DateInfo> = new Map(),
-): FinancialFactLedger {
-  const facts: FinancialFact[] = [];
+): MarketFact[] {
   const marketFacts: MarketFact[] = [];
-  const seen = new Set<string>();
   const seenMarket = new Set<string>();
-
   for (const chunk of chunks) {
-    const sourceDate = sourceDates.get(chunk.sourceIndex);
-    for (const fact of extractMarketFacts(chunk, sourceDate)) {
+    for (const fact of extractMarketFacts(chunk, sourceDates.get(chunk.sourceIndex))) {
       const key = [fact.metric, fact.value, fact.asOfDate ?? '', fact.evidenceId].join('|');
       if (seenMarket.has(key)) continue;
       seenMarket.add(key);
       marketFacts.push(fact);
     }
-
-    if (chunk.tier !== 'A') continue;
-    const text = normalizeText(chunk.text);
-    if (!/revenue|net sales|net income|EPS|gross margin|cash flow|capital expenditures|Business Outlook|guidance|segment|business unit/i.test(text)) {
-      continue;
-    }
-
-    for (const fact of extractAnnualFacts(chunk, sourceDate)) {
-      const key = factKey(fact);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      facts.push(fact);
-    }
-
-    for (const pattern of FACT_PATTERNS) {
-      if (pattern.metric === 'gross_margin' && isSegmentOnlyGrossMarginContext(text)) continue;
-      const match = pattern.pattern.exec(text);
-      if (!match) continue;
-      const fact = makeFact(chunk, pattern, match, text, sourceDate);
-      const key = factKey(fact);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      facts.push(fact);
-    }
-
-    for (const fact of [...extractSegmentFacts(chunk, sourceDate), ...extractSegmentMarginFacts(chunk, sourceDate)]) {
-      const key = factKey(fact);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      facts.push(fact);
-    }
   }
+  return marketFacts;
+}
 
-  const withAmounts = facts.map((fact) => ({ ...fact, amount: parseFactAmount(fact.value, fact.unit) }));
+// 装配管线：去重 → 归一数值 → 合理性闸门 → 冲突裁决 → warnings。
+// 事实来源无关（正则或 LLM 抽取都走这里），是 ledger 唯一的出口。
+export function assembleLedger(
+  rawFacts: FinancialFact[],
+  marketFacts: MarketFact[],
+  extraWarnings: string[] = [],
+): FinancialFactLedger {
+  const seen = new Set<string>();
+  const facts = rawFacts.filter((fact) => {
+    const key = factKey(fact);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
+  const withAmounts = facts.map((fact) => ({ ...fact, amount: fact.amount ?? parseFactAmount(fact.value, fact.unit) }));
   const plausible = withAmounts.filter(isPlausibleFact);
   const droppedCount = withAmounts.length - plausible.length;
   const { resolved, conflicts, warnings: conflictWarnings } = resolveFactConflicts(plausible);
 
-  const warnings = [...conflictWarnings, ...detectLedgerWarnings(resolved, marketFacts)];
+  const warnings = [...extraWarnings, ...conflictWarnings, ...detectLedgerWarnings(resolved, marketFacts)];
   if (droppedCount > 0) {
     warnings.unshift(
       `Plausibility: dropped ${droppedCount} implausible extracted value(s) (negative revenue or out-of-range margin); they did not enter the ledger.`,
@@ -1039,6 +1046,14 @@ export function buildFinancialFactLedger(
     conflicts,
     warnings,
   };
+}
+
+export function buildFinancialFactLedger(
+  chunks: EvidenceChunk[],
+  sourceDates: Map<number, DateInfo> = new Map(),
+): FinancialFactLedger {
+  const facts = chunks.flatMap((chunk) => extractRegexFactsForChunk(chunk, sourceDates.get(chunk.sourceIndex)));
+  return assembleLedger(facts, collectMarketFacts(chunks, sourceDates));
 }
 
 function metricValue(facts: FinancialFact[], metric: FinancialMetric, basis?: FinancialFact['basis']): string {

@@ -24,6 +24,7 @@ import {
   formatFinancialFactLedgerForPrompt,
   type FinancialFactLedger,
 } from '@/lib/financial-ledger';
+import { buildFinancialFactLedgerWithLLM } from '@/lib/financial-extractor';
 import { appendDecisionFrameworkSection } from '@/lib/decision-framework';
 import type { ResearchCheckpoint, ResumePhase } from '@/lib/research-checkpoint';
 import type { GradedSource, Tier } from '@/lib/grader';
@@ -31,7 +32,8 @@ import type { EvidenceChunk } from '@/lib/evidence';
 import type { Skill, SubQuestion } from '@/lib/skills/types';
 
 export const runtime = 'nodejs';
-export const maxDuration = 240;
+// LLM ledger 抽取（100-200s，随 provider 延迟波动）+ 搜索 + 流式生成，240s 会被挤爆
+export const maxDuration = 300;
 
 type SSEEvent =
   | { type: 'status'; message: string }
@@ -114,6 +116,8 @@ function loadCheckpointSources(checkpoint: ResearchCheckpoint): {
     throw new Error('断点资料不完整，请重新开始研究');
   }
   const sourceDates = new Map(promptSources.map((s) => [s.globalIndex, s.dateInfo]));
+  // 断点恢复用同步正则版：ledger 文本已固化在 checkpoint.sourcesText 里，
+  // 这里重建的 ledger 只用于 sanity 核查，不值得为它再花一轮 LLM 抽取。
   const financialLedger = buildFinancialFactLedger(evidenceChunks, sourceDates);
   return { sourcesText, promptSources, evidenceChunks, financialLedger };
 }
@@ -153,7 +157,8 @@ async function runSearchPhase(
   const deduped = dedupeSourcesByUrl(filtered);
   const formatted = formatEvidenceForPrompt(deduped);
   const sourceDates = new Map(formatted.flatSources.map((s) => [s.globalIndex, s.dateInfo]));
-  const ledger = buildFinancialFactLedger(formatted.evidenceChunks, sourceDates);
+  send({ type: 'status', message: '构建财务事实 ledger（LLM 结构化抽取 + 字面回验）...' });
+  const ledger = await buildFinancialFactLedgerWithLLM(formatted.evidenceChunks, sourceDates);
   const ledgerText = formatFinancialFactLedgerForPrompt(ledger);
   const sourcesText = ledgerText ? `${ledgerText}\n\n${formatted.text}` : formatted.text;
   logPerf(
